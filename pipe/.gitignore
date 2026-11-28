@@ -1,0 +1,4 @@
+# lfc build output
+bin/
+src-gen/
+include/

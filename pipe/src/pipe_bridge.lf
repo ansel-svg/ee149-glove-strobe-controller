@@ -14,3 +14,331 @@
 
 	Interfaces with: usb_port.h / usb_port.c, ola_streaming_client, ola_set_dmx
 */
+target C {
+  keepalive: true,
+  files: ["usb_port.c", "usb_port.h"],
+  cmake-include: "usb_port.cmake"
+}
+
+preamble {=
+  #include <ctype.h>
+  #include <pthread.h>
+  #include <signal.h>
+  #include <stdbool.h>
+  #include <stdio.h>
+  #include <stdlib.h>
+  #include <string.h>
+  #include <sys/types.h>
+  #include <sys/wait.h>
+  #include <time.h>
+  #include <unistd.h>
+  #include "usb_port.h"
+=}
+
+// reads the esp32 on its own thread and hands each line to LF as a physical action.
+// if the port drops it tells the watchdog, then keeps retrying until it comes back
+reactor SerialReader {
+  output line: string
+  output lost: bool
+
+  physical action got_line: char*
+  physical action port_gone
+
+  preamble {=
+    static void* line_action = NULL;
+    static void* gone_action = NULL;
+    static const char* port_path = NULL;
+
+    static void* read_thread(void* arg) {
+      (void)arg;
+      char buf[USB_PORT_MAX_LINE];
+      bool waiting_msg = false;
+
+      for (;;) {
+        // dont call usb_port_open until the device exists, otherwise it prints an error every second
+        if (access(port_path, F_OK) != 0) {
+          if (!waiting_msg) {
+            printf("pipe: waiting for %s ...\n", port_path);
+            fflush(stdout);
+            waiting_msg = true;
+          }
+          sleep(1);
+          continue;
+        }
+
+        int fd = usb_port_open(port_path);
+        if (fd < 0) {
+          sleep(1);
+          continue;
+        }
+        waiting_msg = false;
+        printf("pipe: opened %s\n", port_path);
+        fflush(stdout);
+
+        int len;
+        while ((len = usb_port_read_line(fd, buf, sizeof buf)) >= 0) {
+          lf_schedule_copy(line_action, 0, buf, len + 1);
+        }
+
+        usb_port_close(fd);
+        lf_schedule(gone_action, 0);
+        sleep(1);
+      }
+      return NULL;
+    }
+  =}
+
+  reaction(startup) -> got_line, port_gone {=
+    port_path = getenv("PIPE_PORT");
+    if (port_path == NULL || port_path[0] == '\0') port_path = "/dev/cu.usbserial-10";
+
+    line_action = got_line;
+    gone_action = port_gone;
+
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, read_thread, NULL) != 0) {
+      lf_print_error_and_exit("pipe: couldn't start the serial reader thread");
+    }
+    pthread_detach(thread);
+  =}
+
+  reaction(got_line) -> line {=
+    // the action's buffer lives until the end of this tag, which is long enough
+    lf_set(line, got_line->value);
+  =}
+
+  reaction(port_gone) -> lost {=
+    lf_set(lost, true);
+  =}
+}
+
+// DMX: lines go to ola, LOG/MAC lines get printed, everything else is ignored
+reactor Router {
+  input line: string
+  output frame: string  // just the values "v1,v2,..." which is what ola_streaming_client wants
+
+  state bad_lines: int = 0
+
+  preamble {=
+    static char frame_buf[USB_PORT_MAX_LINE];
+
+    // makes sure it's just numbers 0-255 with commas, max 512 of them
+    static bool valid_values(const char* s) {
+      int count = 0;
+      while (*s) {
+        int digits = 0;
+        int value = 0;
+        while (isdigit((unsigned char)*s)) {
+          value = value * 10 + (*s - '0');
+          digits++;
+          s++;
+        }
+        if (digits == 0 || digits > 3 || value > 255) return false;
+        count++;
+        if (*s == ',') {
+          s++;
+          if (*s == '\0') return false;  // trailing comma
+        } else if (*s != '\0') {
+          return false;
+        }
+      }
+      return count >= 1 && count <= 512;
+    }
+
+    static bool printable(const char* s) {
+      for (; *s; s++) {
+        if (!isprint((unsigned char)*s)) return false;
+      }
+      return true;
+    }
+  =}
+
+  reaction(line) -> frame {=
+    const char* s = line->value;
+
+    if (strncmp(s, "DMX:", 4) == 0) {
+      if (valid_values(s + 4) && strlen(s + 4) < sizeof frame_buf) {
+        strcpy(frame_buf, s + 4);
+        lf_set(frame, frame_buf);
+      } else {
+        self->bad_lines++;
+        fprintf(stderr, "pipe: skipped bad DMX line (%d so far): %s\n", self->bad_lines, s);
+      }
+    } else if (s[0] != '\0' && printable(s)) {
+      // boot messages show up here too after a reset, thats fine
+      printf("esp32: %s\n", s);
+      fflush(stdout);
+    }
+  =}
+}
+
+// if frames stop for 2 s, or the port disappears, tell ola to go dark
+reactor Watchdog {
+  input frame: string
+  input lost: bool
+  output blackout: bool
+
+  timer check(0, 100 ms)
+
+  state last_frame: instant_t = 0
+  state dark: bool = true
+
+  reaction(frame) {=
+    self->last_frame = lf_time_logical();
+    if (self->dark) {
+      self->dark = false;
+      printf("pipe: getting DMX frames\n");
+      fflush(stdout);
+    }
+  =}
+
+  reaction(lost) -> blackout {=
+    printf("pipe: serial port lost, blacking out\n");
+    fflush(stdout);
+    self->dark = true;
+    lf_set(blackout, true);
+  =}
+
+  reaction(check) -> blackout {=
+    if (!self->dark && lf_time_logical() - self->last_frame > SEC(2)) {
+      printf("pipe: no DMX frames for 2 s, blacking out\n");
+      fflush(stdout);
+      self->dark = true;
+      lf_set(blackout, true);
+    }
+  =}
+}
+
+// writes frames into ola_streaming_client's stdin, one line per frame
+reactor OlaOut {
+  input frame: string
+  input blackout: bool
+
+  preamble {=
+    static FILE* ola = NULL;
+    static pid_t ola_pid = -1;
+    static int universe = 1;
+    static time_t last_try = 0;
+    static bool complained = false;
+    static char zeros[512 * 2];
+
+    static void ola_close(void) {
+      if (ola != NULL) fclose(ola);  // child sees EOF on stdin and exits
+      ola = NULL;
+      if (ola_pid > 0) waitpid(ola_pid, NULL, 0);
+      ola_pid = -1;
+    }
+
+    static void ola_open(void) {
+      // only retry once a second so a dead olad doesn't get hammered 20x/s
+      time_t now = time(NULL);
+      if (now == last_try) return;
+      last_try = now;
+
+      int fds[2];
+      if (pipe(fds) < 0) return;
+
+      char ubuf[16];
+      snprintf(ubuf, sizeof ubuf, "%d", universe);
+
+      pid_t pid = fork();
+      if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return;
+      }
+      if (pid == 0) {
+        // own process group, so ctrl-c in the terminal doesn't kill it before
+        // we get to send the final blackout. it exits when we close its stdin
+        setpgid(0, 0);
+        dup2(fds[0], STDIN_FILENO);
+        close(fds[0]);
+        close(fds[1]);
+        execlp("ola_streaming_client", "ola_streaming_client", "-u", ubuf, (char*)NULL);
+        _exit(127);
+      }
+
+      close(fds[0]);
+      ola = fdopen(fds[1], "w");
+      ola_pid = pid;
+      if (ola == NULL) {
+        close(fds[1]);
+        ola_close();
+        if (!complained) {
+          fprintf(stderr, "pipe: couldn't start ola_streaming_client\n");
+          complained = true;
+        }
+      }
+    }
+
+    static void ola_send(const char* values) {
+      if (ola == NULL) ola_open();
+      if (ola == NULL) return;
+
+      if (fprintf(ola, "%s\n", values) < 0 || fflush(ola) != 0) {
+        if (!complained) {
+          fprintf(stderr, "pipe: lost ola_streaming_client, is olad running? retrying...\n");
+          complained = true;
+        }
+        ola_close();
+        return;
+      }
+      complained = false;
+    }
+
+    static void ola_blackout(void) {
+      ola_send(zeros);
+    }
+
+    // runs on ctrl-c too, so the light doesn't get stuck on the last frame
+    static void blackout_and_close(void) {
+      if (ola == NULL) return;
+      ola_blackout();
+      ola_close();
+    }
+  =}
+
+  reaction(startup) {=
+    // if ola_streaming_client dies we want an error from fprintf, not a crash
+    signal(SIGPIPE, SIG_IGN);
+
+    const char* u = getenv("PIPE_UNIVERSE");
+    if (u != NULL && atoi(u) > 0) universe = atoi(u);
+
+    // "0,0,0,...,0" with 512 zeros
+    for (int i = 0; i < 512; i++) {
+      zeros[i * 2] = '0';
+      zeros[i * 2 + 1] = (i < 511) ? ',' : '\0';
+    }
+
+    printf("pipe: sending to OLA universe %d\n", universe);
+    fflush(stdout);
+    ola_blackout();  // start dark
+    atexit(blackout_and_close);
+  =}
+
+  reaction(frame) {=
+    ola_send(frame->value);
+  =}
+
+  reaction(blackout) {=
+    ola_blackout();
+  =}
+
+  reaction(shutdown) {=
+    blackout_and_close();
+  =}
+}
+
+main reactor {
+  reader = new SerialReader()
+  router = new Router()
+  guard = new Watchdog()
+  out = new OlaOut()
+
+  reader.line -> router.line
+  reader.lost -> guard.lost
+  router.frame -> guard.frame
+  router.frame -> out.frame
+  guard.blackout -> out.blackout
+}
