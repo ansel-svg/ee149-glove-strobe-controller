@@ -1,5 +1,5 @@
 /*
-	This will be used to define the Atomic 3000 LED's 14-channel profile at DMX address 1,
+	This will be used to define the UKing ZQ06121's 6-channel profile (6H mode) at DMX address 1,
 	as static const data: channel numbers, fixed values for channels the glove does not
 	drive, and the start address. Fixture data only; the output table is in light_map.c.
 
@@ -34,27 +34,18 @@ typedef struct {
   Slot slot[14];                     // slot[i] is DMX channel start + i
 } FixtureProfile;
 
-// PROVISIONAL: placeholder layout until the channel table is filled in from the Martin
-// manual and confirmed at first light (verification step 3). Every channel number and
-// fixed value below is a guess; only the 14-channel count and address 1 are decided.
-static const FixtureProfile PROFILE_ATOMIC3000_14CH = {
-  "atomic14", 1, 14,
-  0, 1, 255,                         // strobe_off, strobe_min, strobe_max (placeholders)
+// our actual light. set the menu to 6H and leave the display on A001.
+// every channel checked by hand with ola_streaming_client
+static const FixtureProfile PROFILE_ZQ06121_6CH = {
+  "zq06121_6ch", 1, 6,
+  0, 1, 255,                         // strobe_off, strobe_min, strobe_max (0 = steady, 1-255 slow to fast)
   {
-    { SLOT_WHITE, 0 },               // 1  white intensity
-    { SLOT_FIXED, 0 },               // 2  strobe duration
-    { SLOT_STROBE, 0 },              // 3  strobe rate
-    { SLOT_FIXED, 0 },               // 4  strobe effect
-    { SLOT_BRIGHTNESS, 0 },          // 5  aura dimmer
-    { SLOT_HUE_R, 0 },               // 6  aura red
-    { SLOT_HUE_G, 0 },               // 7  aura green
-    { SLOT_HUE_B, 0 },               // 8  aura blue
-    { SLOT_FIXED, 0 },               // 9
-    { SLOT_FIXED, 0 },               // 10
-    { SLOT_FIXED, 0 },               // 11
-    { SLOT_FIXED, 0 },               // 12
-    { SLOT_FIXED, 0 },               // 13
-    { SLOT_FIXED, 0 },               // 14
+    { SLOT_BRIGHTNESS, 0 },          // 1  dimmer
+    { SLOT_STROBE, 0 },              // 2  strobe
+    { SLOT_HUE_R, 0 },               // 3  red
+    { SLOT_HUE_G, 0 },               // 4  green
+    { SLOT_HUE_B, 0 },               // 5  blue
+    { SLOT_WHITE, 0 },               // 6  white center bar
   },
 };
 
