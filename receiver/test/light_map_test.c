@@ -1,7 +1,7 @@
 /* Seam: output table (light_map.c). Expected values come from the design doc's output table:
  * cap 165 on light-emitting channels, fade multiplies them, strobe clamped to STROBE_MAX,
  * BLACK in NO_CAL / CAL_FLAT / CAL_FIST and at fade 0. Channel numbers come from the
- * provisional profile in led_profile.h. */
+ * ZQ06121 6H profile in led_profile.h. */
 #include <string.h>
 #include "tu.h"
 #include "receiver_config.h"
@@ -28,7 +28,7 @@ int main(void) {
   int BR = ch_of(SLOT_BRIGHTNESS), R = ch_of(SLOT_HUE_R), G = ch_of(SLOT_HUE_G), B = ch_of(SLOT_HUE_B);
   int ST = ch_of(SLOT_STROBE), W = ch_of(SLOT_WHITE);
   CHECK(BR >= 0 && R >= 0 && G >= 0 && B >= 0 && ST >= 0 && W >= 0, "profile has every control");
-  CHECK(FIXTURE_PROFILE.start == 1 && FIXTURE_PROFILE.count == 14 && DMX_CHANNELS == 14, "14 channels at address 1");
+  CHECK(FIXTURE_PROFILE.start == 1 && FIXTURE_PROFILE.count == 6 && DMX_CHANNELS == 6, "6 channels at address 1");
 
   hand_values h = hv(45.0f, -60.0f, 0.0f, 0.0f);
   light_frame(NO_CAL, &h, 1.0f, d);   CHECK(all_zero(d), "NO_CAL: BLACK");
