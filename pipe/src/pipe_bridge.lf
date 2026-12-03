@@ -1,16 +1,504 @@
 /*
-	This will be the main Lingua Franca program (C target) that pipes DMX lines from
-	the receiver's serial port to OLA on the laptop. It contains four reactors:
-	SerialReader (opens the port, runs a reader thread, schedules physical actions),
-	Router (checks for well-formed DMX: lines, forwards to OLA, prints other lines),
-	Watchdog (timer every 100 ms, blacks out the light after 2 s of silence),
-	and OlaOut (popen to ola_streaming_client, writes frames, 512-zero blackout on
-	shutdown).
+	This is the main Lingua Franca program (C target) that pipes DMX lines from
+	the receiver's serial port to OLA on the laptop. Built with lfc 0.13.0
+	(lf-cli-0.13.0-Linux-x86_64, run on OpenJDK 27).
+
+	Reactors:
+	SerialReader  opens the port and runs a reader thread that schedules a physical action per
+	              line; on a read error or end of file (unplugged) it reports the loss and
+	              reopens the same path every second.
+	Router        forwards well-formed DMX: lines to OlaOut with the prefix stripped, and
+	              prints every other line.
+	Watchdog      timer every `check`: one 512-zero frame when no DMX: line has arrived for
+	              `silence`, or at once when the port is lost; prints once per outage.
+	OlaOut        one long-lived ola_streaming_client -u 1 stream, one frame per line, flushed
+	              at once; timer every 1 s reconnects if olad went away; blacks out at shutdown.
+	StopOnSignal  timer every `check`: turns Ctrl-C and TERM into lf_request_stop, so every
+	              clean stop runs the shutdown blackout.
 
 	Input: serial lines from the receiver via usb_port.c
 
-	Output: DMX frames to OLA via ola_streaming_client -u 1,
-	512-zero blackout frame on silence or shutdown
+	Output: DMX frames to OLA via ola_streaming_client -u 1. The program computes no DMX values.
 
-	Interfaces with: usb_port.h / usb_port.c, ola_streaming_client, ola_set_dmx
+	Run: PIPE_PORT=<port> pipe/bin/pipe_bridge (PIPE_PORT is optional on Linux, required on macOS)
+
+	Interfaces with: usb_port.h / usb_port.c, olad (ola_streaming_client, ola_dev_info, ola_set_dmx)
 */
+target C {
+  keepalive: true,
+  files: ["usb_port.c", "usb_port.h"],
+  cmake-include: ["usb_port.cmake"]
+};
+
+preamble {=
+  #include <stdbool.h>
+  #include <stdio.h>
+  #include "usb_port.h"
+
+  #define LINE_CAP 2100        // a full 512-value DMX: line is 4 + 512*4 - 1 bytes
+  #define DMX_PREFIX "DMX:"
+  #define DMX_MAX_VALUES 512
+  // Prints and flushes at once: the runtime prints to stdout before our reactions run, so
+  // setvbuf cannot change its buffering, and the terminal would show lines late.
+  #define SAY(...) do { printf(__VA_ARGS__); fflush(stdout); } while (0)
+
+  typedef struct {
+    char text[LINE_CAP];
+    int len;
+    bool too_long;
+  } Line;
+
+  typedef struct {
+    char *path;
+    int fd;               // the open port, or -1 while it is gone
+    int wake_r, wake_w;   // a byte written to wake_w stops the reader thread
+    lf_thread_t thread;
+    void *line_action;
+    void *lost_action;
+  } ReaderCtx;
+=}
+
+reactor SerialReader {
+  preamble {=
+    #include <errno.h>
+    #include <fcntl.h>
+    #include <glob.h>
+    #include <stdlib.h>
+    #include <string.h>
+    #include <sys/select.h>
+    #include <unistd.h>
+
+    #ifdef __APPLE__
+    #define DEFAULT_PORT NULL    // required on macOS: the Enttec also shows up as cu.usbserial-*
+    #else
+    #define DEFAULT_PORT "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0"
+    #endif
+    #define REOPEN_MS 1000
+
+    // Waits up to ms for wake_fd to become readable. True if it did (stop now).
+    static bool wait_wake(int wake_fd, int ms) {
+      fd_set set;
+      FD_ZERO(&set);
+      FD_SET(wake_fd, &set);
+      struct timeval tv = { ms / 1000, (ms % 1000) * 1000 };
+      return select(wake_fd + 1, &set, NULL, NULL, &tv) > 0;
+    }
+
+    static void list_candidate_ports(void) {
+    #ifdef __APPLE__
+      const char *patterns[] = { "/dev/cu.usbserial-*", "/dev/cu.wchusbserial*" };
+    #else
+      const char *patterns[] = { "/dev/serial/by-id/*" };
+    #endif
+      int found = 0;
+      SAY("pipe: candidate ports (set PIPE_PORT to the receiver's):\n");
+      for (size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++) {
+        glob_t g;
+        if (glob(patterns[i], 0, NULL, &g) == 0) {
+          for (size_t j = 0; j < g.gl_pathc; j++, found++) SAY("  %s\n", g.gl_pathv[j]);
+        }
+        globfree(&g);
+      }
+      if (found == 0) SAY("  (none found: is the receiver plugged in?)\n");
+    }
+
+    // Reader thread: blocks on the port and hands each line to the runtime as a physical
+    // action. When the port goes away it reports the loss and retries every REOPEN_MS.
+    static void *reader_main(void *arg) {
+      ReaderCtx *ctx = (ReaderCtx *)arg;
+      for (;;) {
+        if (ctx->fd < 0) {
+          if (wait_wake(ctx->wake_r, REOPEN_MS)) break;
+          ctx->fd = usb_port_open(ctx->path);
+          if (ctx->fd >= 0) SAY("pipe: receiver port reopened\n");
+          continue;
+        }
+        Line l;
+        bool too_long = false;
+        int n = usb_port_read_line(ctx->fd, ctx->wake_r, l.text, LINE_CAP, &too_long);
+        if (n == USB_PORT_WOKEN) break;
+        if (n < 0) {
+          SAY("pipe: receiver port closed; retrying every second\n");
+          usb_port_close(ctx->fd);
+          ctx->fd = -1;
+          lf_schedule(ctx->lost_action, 0);
+          continue;
+        }
+        l.len = n;
+        l.too_long = too_long;
+        lf_schedule_copy(ctx->line_action, 0, &l, 1);
+      }
+      if (ctx->fd >= 0) usb_port_close(ctx->fd);
+      ctx->fd = -1;
+      return NULL;
+    }
+  =}
+
+  output out: Line;
+  output lost: bool;
+  physical action line: Line;
+  physical action gone;
+  state ctx: {= ReaderCtx* =} = {= NULL =};
+
+  // Port check at startup: if the port is missing, list the candidates and stop.
+  // After startup, losing the port never stops the program.
+  reaction(startup) -> line, gone {=
+    const char *path = getenv("PIPE_PORT");
+    if (path == NULL || path[0] == '\0') path = DEFAULT_PORT;
+    if (path == NULL) {
+      SAY("pipe: PIPE_PORT is required on macOS\n");
+      list_candidate_ports();
+      lf_request_stop();
+      return;
+    }
+
+    int fd = usb_port_open(path);
+    if (fd < 0) {
+      SAY("pipe: cannot open the receiver's port %s (%s)\n", path, strerror(errno));
+      list_candidate_ports();
+      lf_request_stop();
+      return;
+    }
+
+    int wake[2];
+    if (pipe(wake) != 0) {
+      SAY("pipe: cannot create the reader's wake pipe\n");
+      usb_port_close(fd);
+      lf_request_stop();
+      return;
+    }
+    fcntl(wake[0], F_SETFD, FD_CLOEXEC);
+    fcntl(wake[1], F_SETFD, FD_CLOEXEC);
+
+    ReaderCtx *ctx = calloc(1, sizeof(ReaderCtx));
+    ctx->path = strdup(path);
+    ctx->fd = fd;
+    ctx->wake_r = wake[0];
+    ctx->wake_w = wake[1];
+    ctx->line_action = line;
+    ctx->lost_action = gone;
+    lf_thread_create(&ctx->thread, reader_main, ctx);
+    self->ctx = ctx;
+    SAY("pipe: reading receiver port %s\n", path);
+  =}
+
+  reaction(line) -> out {=
+    lf_set(out, line->value);
+  =}
+
+  reaction(gone) -> lost {=
+    lf_set(lost, true);
+  =}
+
+  // Wakes the reader thread, waits for it to close the port, and frees its context.
+  reaction(shutdown) {=
+    ReaderCtx *ctx = self->ctx;
+    if (ctx == NULL) return;
+    if (write(ctx->wake_w, "x", 1) != 1) SAY("pipe: could not wake the reader thread\n");
+    lf_thread_join(ctx->thread, NULL);
+    close(ctx->wake_r);
+    close(ctx->wake_w);
+    free(ctx->path);
+    free(ctx);
+    self->ctx = NULL;
+  =}
+}
+
+reactor Router {
+  preamble {=
+    #include <string.h>
+
+    // True if s (the text after "DMX:") is 1 to 512 comma-separated values, each 0-255.
+    static bool is_dmx_body(const char *s) {
+      int values = 0;
+      const char *p = s;
+      for (;;) {
+        int digits = 0;
+        int v = 0;
+        while (*p >= '0' && *p <= '9') {
+          v = v * 10 + (*p - '0');
+          p++;
+          digits++;
+        }
+        if (digits == 0 || digits > 3 || v > 255) return false;
+        values++;
+        if (*p == '\0') break;
+        if (*p != ',') return false;
+        p++;
+      }
+      return values >= 1 && values <= DMX_MAX_VALUES;
+    }
+  =}
+
+  input in: Line;
+  output dmx: Line;
+
+  reaction(in) -> dmx {=
+    const Line *l = &in->value;
+    if (l->too_long) {
+      SAY("pipe: dropped over-long line\n");
+      return;
+    }
+    if (strncmp(l->text, DMX_PREFIX, strlen(DMX_PREFIX)) == 0 &&
+        is_dmx_body(l->text + strlen(DMX_PREFIX))) {
+      Line frame;
+      strcpy(frame.text, l->text + strlen(DMX_PREFIX));
+      frame.len = (int)strlen(frame.text);
+      frame.too_long = false;
+      lf_set(dmx, frame);
+    } else {
+      SAY("%s\n", l->text);
+    }
+  =}
+}
+
+reactor Watchdog(silence: time = 2 s, check: time = 100 ms) {
+  input heard: Line;      // a well-formed DMX: line arrived
+  input lost: bool;       // the receiver's port closed
+  output blackout: bool;
+  timer tick(check, check);
+  state last_line: time = 0;
+  state blacked: bool = false;
+
+  reaction(startup) {=
+    self->last_line = lf_time_physical();
+  =}
+
+  // Declared before the check below, so a DMX: line at the same tag holds off the blackout.
+  reaction(heard) {=
+    self->last_line = lf_time_physical();
+    self->blacked = false;
+  =}
+
+  reaction(lost, tick) -> blackout {=
+    if (self->blacked) return;
+    if (!lost->is_present && lf_time_physical() - self->last_line <= self->silence) return;
+    lf_set(blackout, true);
+    self->blacked = true;
+    SAY("receiver lost, light blacked out\n");
+  =}
+}
+
+reactor OlaOut {
+  preamble {=
+    #include <arpa/inet.h>
+    #include <fcntl.h>
+    #include <netinet/in.h>
+    #include <signal.h>
+    #include <string.h>
+    #include <sys/socket.h>
+    #include <sys/types.h>
+    #include <sys/wait.h>
+    #include <unistd.h>
+
+    #define OLAD_RPC_PORT 9010   // where OLA's clients reach olad
+
+    static char zero_frame[DMX_MAX_VALUES * 2];   // "0,0,...,0": 512 zeros
+
+    static void build_zero_frame(void) {
+      for (int i = 0; i < DMX_MAX_VALUES; i++) {
+        zero_frame[2 * i] = '0';
+        zero_frame[2 * i + 1] = (i + 1 < DMX_MAX_VALUES) ? ',' : '\0';
+      }
+    }
+
+    // Runs cmd with its output discarded. True if it exited with status 0.
+    static bool run_quiet(const char *cmd) {
+      FILE *f = popen(cmd, "r");
+      if (f == NULL) return false;
+      char buf[256];
+      while (fgets(buf, sizeof buf, f) != NULL) {}
+      int status = pclose(f);
+      return status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+
+    // True if olad accepts a connection on its RPC port. Not ola_dev_info: OLA's client tools
+    // start olad themselves (olad --daemon --syslog) when it is not running, so they never
+    // report it missing. Every OLA tool below runs only after this check passes.
+    static bool ola_answers(void) {
+      int s = socket(AF_INET, SOCK_STREAM, 0);
+      if (s < 0) return false;
+      struct sockaddr_in addr;
+      memset(&addr, 0, sizeof addr);
+      addr.sin_family = AF_INET;
+      addr.sin_port = htons(OLAD_RPC_PORT);
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      bool ok = connect(s, (struct sockaddr *)&addr, sizeof addr) == 0;
+      close(s);
+      return ok;
+    }
+
+    // Starts ola_streaming_client -u 1 and returns a stream to its stdin. The client gets its
+    // own process group, so a Ctrl-C in the terminal reaches only this program and the stream
+    // is still open for the shutdown blackout.
+    static FILE *open_stream(pid_t *pid_out) {
+      int fds[2];
+      if (pipe(fds) != 0) return NULL;
+      pid_t pid = fork();
+      if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return NULL;
+      }
+      if (pid == 0) {
+        setpgid(0, 0);
+        dup2(fds[0], STDIN_FILENO);
+        close(fds[0]);
+        close(fds[1]);
+        execlp("ola_streaming_client", "ola_streaming_client", "-u", "1", (char *)NULL);
+        _exit(127);
+      }
+      close(fds[0]);
+      fcntl(fds[1], F_SETFD, FD_CLOEXEC);   // later child processes must not hold the stream open
+      FILE *f = fdopen(fds[1], "w");
+      if (f == NULL) {
+        close(fds[1]);
+        kill(pid, SIGTERM);
+        waitpid(pid, NULL, 0);
+        return NULL;
+      }
+      *pid_out = pid;
+      return f;
+    }
+
+    // Closes the stream and waits up to 1 s for the client to exit, then kills it.
+    static void close_stream(FILE **stream, pid_t *pid) {
+      if (*stream != NULL) fclose(*stream);
+      *stream = NULL;
+      if (*pid <= 0) return;
+      for (int i = 0; i < 100; i++) {
+        if (waitpid(*pid, NULL, WNOHANG) != 0) {
+          *pid = -1;
+          return;
+        }
+        usleep(10000);
+      }
+      kill(*pid, SIGKILL);
+      waitpid(*pid, NULL, 0);
+      *pid = -1;
+    }
+
+    static bool send_line(FILE *stream, const char *text) {
+      return stream != NULL && fprintf(stream, "%s\n", text) >= 0 && fflush(stream) == 0;
+    }
+  =}
+
+  input frame: Line;
+  input blackout: bool;
+  timer retry(1 s, 1 s);
+  state stream: {= FILE* =} = {= NULL =};
+  state pid: int = -1;
+
+  // OLA check at startup: if olad does not answer, say so and stop.
+  reaction(startup) {=
+    signal(SIGPIPE, SIG_IGN);   // olad or the client going away must not kill the pipe
+    build_zero_frame();
+    if (!ola_answers()) {
+      SAY("OLA unreachable: start olad, then run the pipe again\n");
+      lf_request_stop();
+      return;
+    }
+    pid_t pid = -1;
+    self->stream = open_stream(&pid);
+    self->pid = pid;
+    if (self->stream == NULL) {
+      SAY("pipe: cannot start ola_streaming_client\n");
+      lf_request_stop();
+      return;
+    }
+    SAY("pipe: sending frames to OLA universe 1\n");
+  =}
+
+  // The blackout frame goes through the same stream as normal frames, so OLA's merge
+  // cannot keep an older value from this client.
+  reaction(frame, blackout) {=
+    if (self->stream == NULL) return;   // OLA lost: frames are dropped until it is back
+    bool ok = true;
+    if (frame->is_present) ok = send_line(self->stream, frame->value.text);
+    if (ok && blackout->is_present) ok = send_line(self->stream, zero_frame);
+    if (ok) return;
+    pid_t pid = self->pid;
+    close_stream(&self->stream, &pid);
+    self->pid = pid;
+    SAY("OLA lost: frames dropped; retrying every second\n");
+  =}
+
+  reaction(retry) {=
+    if (self->stream != NULL || !ola_answers()) return;
+    pid_t pid = -1;
+    self->stream = open_stream(&pid);
+    self->pid = pid;
+    if (self->stream != NULL) SAY("pipe: OLA back, sending frames again\n");
+  =}
+
+  // Every clean stop: a 512-zero frame through the stream, then a second blackout on its own.
+  reaction(shutdown) {=
+    if (self->stream != NULL) {
+      send_line(self->stream, zero_frame);
+      pid_t pid = self->pid;
+      close_stream(&self->stream, &pid);
+      self->pid = pid;
+    }
+    char cmd[sizeof zero_frame + 32];
+    snprintf(cmd, sizeof cmd, "ola_set_dmx -u 1 -d %s 2>&1", zero_frame);
+    if (ola_answers() && run_quiet(cmd)) {
+      SAY("pipe: light blacked out\n");
+    } else {
+      SAY("pipe: OLA not reachable for the final blackout\n");
+    }
+  =}
+}
+
+reactor StopOnSignal(check: time = 100 ms) {
+  preamble {=
+    #include <signal.h>
+    #include <string.h>
+    #include <unistd.h>
+
+    static volatile sig_atomic_t stop_signals = 0;
+
+    // Only sets a flag (the async-signal-safe part); the timer below does the stop.
+    // A second Ctrl-C quits at once, without the blackout.
+    static void on_stop_signal(int sig) {
+      (void)sig;
+      stop_signals = stop_signals + 1;
+      if (stop_signals > 1) _exit(130);
+    }
+  =}
+
+  timer tick(check, check);
+  state stopping: bool = false;
+
+  // lfc 0.13's runtime maps SIGINT to exit(), which skips shutdown reactions, and leaves TERM
+  // at its default, which kills the program. Both are replaced here so every clean stop runs
+  // the shutdown reactions (the blackout in OlaOut, closing the port in SerialReader).
+  reaction(startup) {=
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_stop_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+  =}
+
+  reaction(tick) {=
+    if (stop_signals == 0 || self->stopping) return;
+    self->stopping = true;
+    SAY("pipe: stopping, blacking out the light\n");
+    lf_request_stop();
+  =}
+}
+
+main reactor pipe_bridge(silence: time = 2 s, check: time = 100 ms) {  // LF requires the main reactor to match the file name
+  reader = new SerialReader();
+  router = new Router();
+  guard = new Watchdog(silence = silence, check = check);   // "watchdog" is an LF keyword
+  ola = new OlaOut();
+  stopper = new StopOnSignal(check = check);
+
+  reader.out -> router.in;
+  router.dmx -> ola.frame;
+  router.dmx -> guard.heard;
+  reader.lost -> guard.lost;
+  guard.blackout -> ola.blackout;
+}
