@@ -13,8 +13,8 @@
 // 1 = build made-up glove packets (test_source.c) instead of listening for ESP-NOW.
 #define RECEIVER_TEST_MODE 0
 
-// Atomic 3000 profile: 14 DMX channels starting at address 1.
-#define DMX_CHANNELS 14
+// ZQ06121 in 6H mode, 6 DMX channels starting at address 1
+#define DMX_CHANNELS 6
 
 // One DMX: line every OUTPUT_PERIOD_MS (50 ms = 20 lines per second, above the 10/s minimum).
 #define OUTPUT_PERIOD_MS 50
@@ -72,6 +72,6 @@
 #endif
 
 // Fixture profile, from led_profile.h.
-#define FIXTURE_PROFILE PROFILE_ATOMIC3000_14CH
+#define FIXTURE_PROFILE PROFILE_ZQ06121_6CH
 
 #endif

@@ -25,7 +25,7 @@
 #include "test_source.h"
 #endif
 
-// black_frame = all 14 channels are 0'd out (or black/off)
+// black_frame = all channels are 0'd out (or black/off)
 static uint8_t black_frame[DMX_CHANNELS] = {0};
 static uint32_t last_output_ms = 0;
 static ReceiverState receiver_state;
