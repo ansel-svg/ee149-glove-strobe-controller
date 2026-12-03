@@ -8,9 +8,10 @@
 	Output: "calibration": per-finger open/closed readings,
 	"enabled_mask", flat-hand baseline, to state.c and storage
 
-	Interfaces with: state.c, calibration.h, receiver_config.h, light_map.c
+	Interfaces with: state.c, calibration.h, receiver_config.h, light_map.c, dmx_line.h
 */
-#include <stdio.h>
+#include <stddef.h>
+#include "dmx_line.h"
 #include <string.h>
 #include "driver/gpio.h"
 #include "nvs.h"
@@ -91,9 +92,9 @@ void calibration_begin(void) {
   load_from_nvs();
 #endif
   if (valid) {
-    printf("LOG CAL loaded enabled=0x%02X\n", (unsigned)cal.enabled_mask);
+    log_print("CAL loaded enabled=0x%02X", (unsigned)cal.enabled_mask);
   } else {
-    printf("LOG CAL none\n");
+    log_print("CAL none");
   }
 }
 
@@ -181,7 +182,7 @@ CalResult cal_finish_fist(void) {
     int span = closed - open;
     if (span < 0) span = -span;
     if (span < CAL_MIN_SPAN) {
-      printf("LOG CAL finger=%d disabled\n", i);
+      log_print("CAL finger=%d disabled", i);
     } else {
       mask |= (uint8_t)(1u << i);
     }
@@ -198,6 +199,6 @@ CalResult cal_finish_fist(void) {
 
   cal = candidate;
   valid = true;
-  printf("LOG CAL saved enabled=0x%02X\n", (unsigned)mask);
+  log_print("CAL saved enabled=0x%02X", (unsigned)mask);
   return CAL_OK;
 }

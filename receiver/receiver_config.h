@@ -11,7 +11,22 @@
 #define RECEIVER_CONFIG_H
 
 // 1 = build made-up glove packets (test_source.c) instead of listening for ESP-NOW.
+// A build can override it without editing this file: -DRECEIVER_TEST_MODE=1.
+#ifndef RECEIVER_TEST_MODE
 #define RECEIVER_TEST_MODE 0
+#endif
+
+// Test mode only: which edge case test_source.c plays. NONE is the plain sweep.
+// SILENCE: DMX: lines for SILENCE_ON_MS, then none for SILENCE_OFF_MS, repeating, while every
+// other line keeps printing. It trips the pipe's 2 s watchdog (receiver-to-pipe ticket 02).
+// A build can override it: -DTEST_SCENARIO=TEST_SCENARIO_SILENCE.
+#define TEST_SCENARIO_NONE 0
+#define TEST_SCENARIO_SILENCE 1
+#ifndef TEST_SCENARIO
+#define TEST_SCENARIO TEST_SCENARIO_NONE
+#endif
+#define SILENCE_ON_MS 5000
+#define SILENCE_OFF_MS 5000
 
 // Atomic 3000 profile: 14 DMX channels starting at address 1.
 #define DMX_CHANNELS 14

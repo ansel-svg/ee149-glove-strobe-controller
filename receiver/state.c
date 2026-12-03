@@ -6,9 +6,10 @@
 
 	Output: none
 
-	Interfaces with: none
+	Interfaces with: state.h, calibration.h, receiver_config.h, dmx_line.h
 */
-#include <stdio.h>
+#include <stddef.h>
+#include "dmx_line.h"
 #include "state.h"
 #include "calibration.h"
 #include "receiver_config.h"
@@ -75,16 +76,16 @@ static const char *cal_fail_reason(CalResult r) {
 static void mode_enter(ReceiverState *s, Mode next, uint32_t now_ms) {
   s->mode = next;
   s->entered_ms = now_ms;
-  if (next == NO_CAL) printf("LOG CAL none\n");
-  if (next == OPEN) printf("LOG MODE OPEN\n");
-  if (next == FIST) printf("LOG MODE FIST\n");
+  if (next == NO_CAL) log_print("CAL none");
+  if (next == OPEN) log_print("MODE OPEN");
+  if (next == FIST) log_print("MODE FIST");
   if (next == CAL_FLAT) {
     cal_capture_clear();
-    printf("LOG CAL step=flat\n");
+    log_print("CAL step=flat");
   }
   if (next == CAL_FIST) {
     cal_capture_clear();
-    printf("LOG CAL step=fist\n");
+    log_print("CAL step=fist");
   }
 }
 
@@ -98,7 +99,7 @@ void state_begin(ReceiverState *s, uint32_t now_ms) {
   s->entered_ms = now_ms;
   if (calibration_valid()) {
     s->mode = OPEN;
-    printf("LOG MODE OPEN\n");
+    log_print("MODE OPEN");
   } else {
     s->mode = NO_CAL;
   }
@@ -122,7 +123,7 @@ void state_tick(ReceiverState *s, const GlovePacket *p_or_null, uint32_t now_ms)
         if (cal_finish_flat()) {
           next = CAL_FIST;
         } else {
-          printf("LOG CAL failed reason=no_samples\n");
+          log_print("CAL failed reason=no_samples");
           next = NO_CAL;
           if (calibration_valid()) next = OPEN;
         }
@@ -138,7 +139,7 @@ void state_tick(ReceiverState *s, const GlovePacket *p_or_null, uint32_t now_ms)
           s->fist_disabled_logged = false;
           next = OPEN;
         } else {
-          printf("LOG CAL failed reason=%s\n", cal_fail_reason(result));
+          log_print("CAL failed reason=%s", cal_fail_reason(result));
           next = NO_CAL;
           if (calibration_valid()) next = OPEN;
         }
@@ -159,7 +160,7 @@ void state_tick(ReceiverState *s, const GlovePacket *p_or_null, uint32_t now_ms)
       }
       if (p_or_null) hand_update(s, p_or_null);
       if ((cal->enabled_mask & ((1u << GLOVE_FINGER_COUNT) - 1)) == 0) {
-        if (!s->fist_disabled_logged) printf("LOG FIST disabled\n");
+        if (!s->fist_disabled_logged) log_print("FIST disabled");
         s->fist_disabled_logged = true;
         break;
       }

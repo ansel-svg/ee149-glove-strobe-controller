@@ -12,10 +12,11 @@
 	"fade_factor": float,
 	"link_stats"
 
-	Interfaces with: espnow_link.h, state.c, light_map.c, src/glove_packet.h, receiver_config.h
+	Interfaces with: espnow_link.h, state.c, light_map.c, src/glove_packet.h, receiver_config.h, dmx_line.h
 */
 
-#include <stdio.h>
+#include <stddef.h>
+#include "dmx_line.h"
 #include <string.h>
 #include <stdatomic.h>
 #include "esp_now.h"
@@ -72,26 +73,26 @@ static void on_espnow_recv(const esp_now_recv_info_t *info, const uint8_t *data,
 void link_begin(bool radio) {
   latest_slot = xQueueCreate(1, sizeof(GlovePacket));
   if (latest_slot == NULL) {
-    printf("LOG RADIO queue create failed\n");
+    log_print("RADIO queue create failed");
     return;
   }
   if (!radio) return;
 
   esp_err_t err = esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
-  if (err != ESP_OK) printf("LOG RADIO channel err=%d\n", (int)err);
+  if (err != ESP_OK) log_print("RADIO channel err=%d", (int)err);
 
   // Unicast needs the receiver's own MAC to be RECEIVER_MAC. Call order not yet checked on the board.
   static const uint8_t receiver_mac[6] = RECEIVER_MAC;
   err = esp_wifi_set_mac(WIFI_IF_STA, receiver_mac);
-  if (err != ESP_OK) printf("LOG RADIO set mac err=%d\n", (int)err);
+  if (err != ESP_OK) log_print("RADIO set mac err=%d", (int)err);
 
   err = esp_now_init();
   if (err != ESP_OK) {
-    printf("LOG RADIO esp_now_init err=%d\n", (int)err);
+    log_print("RADIO esp_now_init err=%d", (int)err);
     return;
   }
   err = esp_now_register_recv_cb(on_espnow_recv);
-  if (err != ESP_OK) printf("LOG RADIO recv cb err=%d\n", (int)err);
+  if (err != ESP_OK) log_print("RADIO recv cb err=%d", (int)err);
 }
 
 bool packet_fetch(GlovePacket *glove_packet) {
@@ -104,7 +105,7 @@ static bool imu_failing = false;
 bool packet_take(GlovePacket *glove_packet) {
   if (!packet_fetch(glove_packet)) return false;
   if (glove_packet->flags & GLOVE_FLAG_IMU_FAILED) {
-    if (!imu_failing) printf("LOG IMU failed\n");
+    if (!imu_failing) log_print("IMU failed");
     imu_failing = true;
     return false;
   }
@@ -127,7 +128,7 @@ void link_stats_log(uint32_t now_ms) {
   link_stats st;
   link_stats_tick(&st);
   if (st.received == 0 && st.rejected == 0) return;   // nothing heard yet: stay quiet
-  printf("LOG LINK stats rx=%lu drop=%lu gap=%lu\n",
+  log_print("LINK stats rx=%lu drop=%lu gap=%lu",
          (unsigned long)st.received, (unsigned long)st.rejected, (unsigned long)st.gaps);
 }
 
@@ -152,11 +153,11 @@ float link_fade(uint32_t now_ms, bool got_packet) {
   bool fresh = (now_ms - last_valid_ms) <= LINK_TIMEOUT_MS;
   if (fresh && !link_up) {
     link_up = true;
-    printf("LOG LINK ok\n");
+    log_print("LINK ok");
   }
   if (!fresh && link_up) {
     link_up = false;
-    printf("LOG LINK lost\n");
+    log_print("LINK lost");
   }
 
   float step = (float)elapsed_ms / (float)FADE_MS;

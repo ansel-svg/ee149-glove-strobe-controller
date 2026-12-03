@@ -59,4 +59,13 @@ void test_source_tick(uint32_t tick_count) {
   link_accept(raw_packet, sizeof(raw_packet));
 }
 
+bool test_source_silent(uint32_t now_ms) {
+#if TEST_SCENARIO == TEST_SCENARIO_SILENCE
+  return now_ms % (SILENCE_ON_MS + SILENCE_OFF_MS) >= SILENCE_ON_MS;
+#else
+  (void)now_ms;
+  return false;
+#endif
+}
+
 #endif
