@@ -1,0 +1,166 @@
+GLOVE STROBE CONTROLLER - SETUP AND RUN INSTRUCTIONS
+====================================================
+
+System:  glove ESP32 (transmitter) --ESP-NOW--> receiver ESP32 --USB--> laptop
+         (pipe_bridge + OLA) --USB--> Enttec DMX USB Pro --XLR--> light (ZQ06121)
+
+Two Arduino sketches, one per board:
+  glove/glove.ino        -> the ESP32 on the glove (transmitter)
+  receiver/receiver.ino  -> the ESP32 plugged into the laptop (receiver)
+The laptop runs pipe/src/pipe_bridge.lf (Lingua Franca) and OLA. Linux or macOS only.
+
+Label the two ESP32 boards "GLOVE" and "RECEIVER" so they never get swapped.
+
+
+1. ONE-TIME ARDUINO IDE SETUP (any laptop that flashes the boards)
+------------------------------------------------------------------
+1. Install Arduino IDE 2.
+2. Tools > Board > Boards Manager: search "esp32", install "esp32 by Espressif Systems",
+   version 3.1 or newer (the receiver will not compile on 2.x).
+3. If no COM / tty port appears when a board is plugged in, install the CH340 USB driver
+   (the Thing Plus USB-C uses a CH340C USB-serial chip).
+4. No extra libraries are needed.
+
+Board settings (Tools menu), for both boards:
+  Board:         "SparkFun ESP32 Thing Plus C" (or "ESP32 Dev Module")
+  Upload speed:  921600 (drop to 115200 if uploads fail)
+  Port:          the port of the board you are flashing
+
+
+2. GLOVE WIRING (reference)
+---------------------------
+All sensors connect to the GLOVE ESP32. The receiver has no sensors.
+  Flex sensors (voltage dividers powered from 3V3, never 5V):
+    thumb  = not wired (sends 0, calibration disables it)
+    index  = A2 (GPIO 34)
+    middle = A3 (GPIO 39)
+    ring   = A4 (GPIO 36)
+    pinky  = A5 (GPIO 35)
+  Never use A0 / A1 (GPIO 26 / 25) for flex sensors: analog reads fail while ESP-NOW is on.
+  MPU-6050: SDA -> A0 (GPIO 26), SCL -> A1 (GPIO 25), VCC -> 3V3, GND -> GND.
+    AD0, XDA, XCL, INT left unconnected. (I2C is digital, so A0/A1 work for it.)
+    The board's own SDA/SCL pins (21/22) did not work with the MPU on our glove board.
+Pin numbers live in glove/src/glove_config.h.
+
+
+3. FLASH THE GLOVE
+------------------
+1. Plug in the GLOVE board. Open glove/glove.ino. Select its port. Click Upload.
+   If upload says "Failed to connect": hold the BOOT button while the upload starts.
+2. Open Serial Monitor at 115200 baud. Expected:
+     LOG IMU found at 0x68
+     LOG RADIO ok, sending to 02:47:4C:56:00:01 on channel 1
+     seq=... imu=ok pitch= ... roll= ... flex=0,....,....,....,.... sendfail=0   (5x per second)
+3. Blue LED on the glove board: blinking = sending; solid on = IMU not answering.
+
+First-run checks (only needed once, or after re-mounting the IMU):
+  a. Hand flat: pitch and roll both near 0.
+     Roll near +-180 instead?             -> set IMU_Z_SIGN -1
+  b. Tilt fingers up: pitch goes positive.
+     Goes negative?                       -> set IMU_X_SIGN -1
+  c. Tilting fingers moves roll instead of pitch?  -> set IMU_SWAP_XY 1
+  d. Roll goes the wrong way for the demo?          -> set IMU_Y_SIGN -1
+  e. Each wired finger's flex value changes by MORE than 300 between open hand and fist.
+     If not: check the solder joint, or use a larger divider resistor.
+  These settings are in glove/src/glove_config.h. Re-upload after changing them.
+  When done, GLOVE_DEBUG_PRINT can stay 1 (harmless) or be set to 0.
+
+
+4. FLASH THE RECEIVER
+---------------------
+1. In receiver/receiver_config.h, check RECEIVER_TEST_MODE is 0 (real glove).
+2. Plug in the RECEIVER board. Open receiver/receiver.ino. Select its port. Upload.
+3. Serial Monitor at 115200, press the board's RESET/EN button. Expected near the top:
+     DMX:0,0,0,0,0,0
+     MAC: 02:47:4C:56:00:01
+   If the MAC line shows a different address (or "LOG RADIO set mac err="), the glove
+   cannot reach it: note the printed MAC and tell the software team.
+4. Turn the glove on. Expected:
+     LOG LINK ok
+     LOG LINK stats rx=<rising> drop=0 gap=<small>    (every 10 s)
+5. CLOSE THE SERIAL MONITOR before starting the laptop pipe. Only one program can use
+   the receiver's port at a time.
+
+
+5. CALIBRATE (each new wearer, or after the glove is adjusted)
+--------------------------------------------------------------
+Calibration is stored in the receiver's flash and survives power cycles.
+1. Glove on, sending (LED blinking). Light is black until calibrated the first time.
+2. Hold the RECEIVER's BOOT button for 1.5 s, then release.     -> LOG CAL step=flat
+3. Hold the hand FLAT and still (palm down, "neutral") for 3 s. -> LOG CAL step=fist
+4. Make a FIST and hold it for 3 s.                             -> LOG CAL saved enabled=0x1E
+   0x1E = the 4 wired fingers. Any "LOG CAL finger=N disabled" for a wired finger
+   means that sensor's range is too small: check it, then recalibrate.
+   "LOG CAL failed" = the old calibration is kept; try again.
+5. Using it:
+     Open hand: pitch = brightness, roll = colour.          (LOG MODE OPEN)
+     Fist:      pitch = strobe rate, roll = white intensity. (LOG MODE FIST)
+
+
+6. LAPTOP: OLA + PIPE (Linux or macOS)
+--------------------------------------
+One-time:
+1. Install OLA (Linux: apt install ola; macOS: brew install ola) and Lingua Franca lfc 0.13.
+2. Stop olad. Copy the plugin config so OLA only opens the Enttec, never the receiver:
+     Linux: cp pipe/ola/ola-usbserial.linux.conf ~/.ola/ola-usbserial.conf
+     macOS: cp pipe/ola/ola-usbserial.macos.conf ~/.ola/ola-usbserial.conf
+   Set "enabled = false" in every other ~/.ola/ola-*.conf except ola-dummy.conf.
+   Check the Enttec's device name (Linux: ls /dev/serial/by-id/ ; macOS: ls /dev/cu.usbserial-*)
+   matches device_prefix in that file.
+3. Patch the Enttec to universe 1 (OLA web UI at http://localhost:9090), and set the light
+   to 6H mode, address A001.
+4. Build the pipe:  lfc pipe/src/pipe_bridge.lf      (creates pipe/bin/pipe_bridge)
+
+Each run:
+1. Plug in: Enttec (USB), XLR to the light, receiver ESP32 (USB). Power the light.
+2. Start OLA:    olad -l 3          (or olad --daemon)
+   Check:        ola_dev_info       (the Enttec should be listed)
+3. Start pipe:
+     Linux:  pipe/bin/pipe_bridge
+     macOS:  PIPE_PORT=/dev/cu.usbserial-<receiver> pipe/bin/pipe_bridge
+   Expected: "pipe: sending frames to OLA universe 1"
+4. Stop with Ctrl-C once: the pipe blacks out the light before exiting.
+
+
+7. SAFETY
+---------
+- Light channels are capped at 65% brightness in the receiver.
+- STROBE_MAX in receiver/receiver_config.h limits the strobe rate. Set it so the light
+  flashes no more than about 3 times per second for public demos. Post a flashing-light
+  warning sign.
+- Fail-safes: glove off or out of range -> light fades to black within 1.5 s.
+  Receiver unplugged -> pipe blacks out within 2 s.
+
+
+8. BACKUP DEMO (no glove needed)
+--------------------------------
+1. Set RECEIVER_TEST_MODE to 1 in receiver/receiver_config.h and re-flash the receiver.
+2. The receiver makes up packets: pitch/roll sweep, fist toggles every 4 s.
+   (Strobe is limited to 40 in test mode.)
+3. Run OLA + pipe as in section 6. Set RECEIVER_TEST_MODE back to 0 afterwards.
+Also keep a pre-recorded video of the full demo.
+
+
+9. TROUBLESHOOTING
+------------------
+Light stays black:
+  - Receiver log says "LOG CAL none"         -> calibrate (section 5)
+  - No "LOG LINK ok"                         -> glove off, flat battery, or MAC mismatch (4.3)
+  - "LOG IMU failed" on receiver             -> IMU wiring on the glove (LED solid on)
+  - Pipe says "OLA unreachable"              -> start olad
+  - ola_dev_info has no Enttec               -> check the OLA config (section 6.2)
+  - Light not in 6H mode / not at A001       -> set it on the fixture's menu
+Upload fails                                 -> hold BOOT during upload; lower upload speed
+No port in Arduino IDE                       -> CH340 driver; try another USB-C cable (data, not charge-only)
+Pipe sees nothing                            -> close the Arduino Serial Monitor
+Light jumpy                                  -> recalibrate with the hand still; tell software team
+High "gap=" in LOG LINK stats                -> move receiver closer / line of sight; try another
+                                                ESPNOW_CHANNEL (1, 6, 11) in BOTH glove_packet.h copies
+
+
+10. LAPTOP TESTS (software team, before flashing changed code)
+--------------------------------------------------------------
+Needs gcc + make (Linux, macOS or WSL; not plain Windows).
+  cd receiver/test && make test
+  cd glove/test && make test
+Each test prints "RESULT: N passed, 0 failed". Any FAIL line means something broke.
