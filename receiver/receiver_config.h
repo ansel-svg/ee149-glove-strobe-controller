@@ -23,9 +23,10 @@
 #define TEST_PACKET_PERIOD_MS 20
 
 // Link loss: no valid packet for LINK_TIMEOUT_MS starts the fade to black.
-// FADE_MS is the time to go from 0 to 1 (or 1 to 0). Black within LINK_TIMEOUT_MS + FADE_MS = 1.5 s.
-#define LINK_TIMEOUT_MS 500
-#define FADE_MS 1000
+// FADE_MS is the time to go from 0 to 1 (or 1 to 0). black within LINK_TIMEOUT_MS + FADE_MS = ~250 ms
+// (glove sends every 20 ms, so 100 ms -> about 5 missed packets)
+#define LINK_TIMEOUT_MS 100
+#define FADE_MS 150
 
 // Test mode's built-in calibration (used instead of NVS). Matches the test source's flex values.
 #define TEST_CAL_FLEX_OPEN 1000
