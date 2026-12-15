@@ -158,7 +158,7 @@ void setup() {
   analogReadResolution(12);  // 0-4095, what FLEX_ADC_MAX and the receiver expect
 
   Wire.begin(IMU_SDA_PIN, IMU_SCL_PIN);
-  Wire.setClock(400000);
+  Wire.setClock(IMU_I2C_HZ);
   if (imu_begin()) {
     Serial.printf("LOG IMU found at 0x%02X\n", imu_addr);
   } else {

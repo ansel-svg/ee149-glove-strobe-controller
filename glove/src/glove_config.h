@@ -24,6 +24,10 @@
 #define IMU_SDA_PIN 26  // A0
 #define IMU_SCL_PIN 25  // A1
 
+// I2C clock for the MPU. 100 kHz, same as tools/mpu_check_standalone: more forgiving of long
+// jumper wires than 400 kHz, and still fast enough (one read is about 1 ms of a 20 ms period).
+#define IMU_I2C_HZ 100000
+
 // IMU mounting fix-ups. Set these after the first run, using the debug print:
 //   flat hand should read pitch ~0, roll ~0 (not ~180)  -> else IMU_Z_SIGN -1
 //   fingers tilted up should make pitch go positive    -> else IMU_X_SIGN -1
