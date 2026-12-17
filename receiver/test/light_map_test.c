@@ -31,47 +31,47 @@ int main(void) {
   CHECK(FIXTURE_PROFILE.start == 1 && FIXTURE_PROFILE.count == 6 && DMX_CHANNELS == 6, "6 channels at address 1");
 
   hand_values h = hv(45.0f, -60.0f, 0.0f, 0.0f);
-  light_frame(NO_CAL, &h, 1.0f, d);   CHECK(all_zero(d), "NO_CAL: BLACK");
-  light_frame(CAL_FLAT, &h, 1.0f, d); CHECK(all_zero(d), "CAL_FLAT: BLACK");
-  light_frame(CAL_FIST, &h, 1.0f, d); CHECK(all_zero(d), "CAL_FIST: BLACK");
-  light_frame(OPEN, &h, 0.0f, d);     CHECK(all_zero(d), "fade 0: BLACK");
+  light_frame(NO_CAL, &h, NULL, 1.0f, d);   CHECK(all_zero(d), "NO_CAL: BLACK");
+  light_frame(CAL_FLAT, &h, NULL, 1.0f, d); CHECK(all_zero(d), "CAL_FLAT: BLACK");
+  light_frame(CAL_FIST, &h, NULL, 1.0f, d); CHECK(all_zero(d), "CAL_FIST: BLACK");
+  light_frame(OPEN, &h, NULL, 0.0f, d);     CHECK(all_zero(d), "fade 0: BLACK");
 
   /* OPEN: pitch +45 -> full brightness = 165; roll -60 -> hue 0 = red */
-  light_frame(OPEN, &h, 1.0f, d);
+  light_frame(OPEN, &h, NULL, 1.0f, d);
   CHECK(d[BR] == 165, "OPEN pitch +45: brightness 165 (the cap)");
   CHECK(d[R] == 165 && d[G] == 0 && d[B] == 0, "OPEN roll -60: hue 0 (red at full value, capped)");
   CHECK(d[W] == 0 && d[ST] == FIXTURE_PROFILE.strobe_off, "OPEN: white 0, strobe off");
 
   h = hv(-45.0f, 0.0f, 0, 0);
-  light_frame(OPEN, &h, 1.0f, d);
+  light_frame(OPEN, &h, NULL, 1.0f, d);
   CHECK(d[BR] == 0, "OPEN pitch -45: brightness 0");
   CHECK(d[G] == 165 && d[R] == 0 && d[B] == 82, "OPEN roll 0: hue 150 -> green 165, blue half (82)");
   h = hv(0.0f, 60.0f, 0, 0);
-  light_frame(OPEN, &h, 1.0f, d);
+  light_frame(OPEN, &h, NULL, 1.0f, d);
   CHECK(d[R] == 165 && d[B] == 165 && d[G] == 0, "OPEN roll +60: hue 300 (magenta)");
   CHECK(d[BR] == 82, "OPEN pitch 0: brightness half of 165 (82)");
 
   /* out-of-range inputs clamp */
   h = hv(200.0f, 500.0f, 0, 0);
-  light_frame(OPEN, &h, 1.0f, d);
+  light_frame(OPEN, &h, NULL, 1.0f, d);
   CHECK(d[BR] == 165, "pitch beyond range clamps to 165");
 
   /* fade multiplies light channels */
   h = hv(45.0f, -60.0f, 0, 0);
-  light_frame(OPEN, &h, 0.5f, d);
+  light_frame(OPEN, &h, NULL, 0.5f, d);
   CHECK(d[BR] == 82 && d[R] == 82, "fade 0.5 halves brightness and colour");
 
   /* FIST: brightness and hue held; pitch -> strobe; roll -> white */
   h = hv(45.0f, 60.0f, 45.0f, -60.0f);
-  light_frame(FIST, &h, 1.0f, d);
+  light_frame(FIST, &h, NULL, 1.0f, d);
   CHECK(d[BR] == 165 && d[R] == 165 && d[G] == 0, "FIST: brightness and hue come from the held angles");
   CHECK(d[W] == 165, "FIST roll +60: white 165");
   CHECK(d[ST] == (STROBE_MAX < FIXTURE_PROFILE.strobe_max ? STROBE_MAX : FIXTURE_PROFILE.strobe_max), "FIST pitch +45: strobe at the clamped maximum");
   h = hv(-45.0f, -60.0f, 45.0f, -60.0f);
-  light_frame(FIST, &h, 1.0f, d);
+  light_frame(FIST, &h, NULL, 1.0f, d);
   CHECK(d[ST] == FIXTURE_PROFILE.strobe_min && d[W] == 0, "FIST pitch -45: strobe_min; roll -60: white 0");
   h = hv(45.0f, 60.0f, 45.0f, -60.0f);
-  light_frame(FIST, &h, 0.5f, d);
+  light_frame(FIST, &h, NULL, 0.5f, d);
   CHECK(d[W] == 82 && d[ST] <= STROBE_MAX, "fade halves white; strobe is not faded and stays <= STROBE_MAX");
 
   /* nothing light-emitting ever exceeds the cap, over a sweep */
@@ -80,13 +80,33 @@ int main(void) {
     for (float p = -90; p <= 90; p += 3)
       for (float r = -90; r <= 90; r += 3) {
         h = hv(p, r, p, r);
-        light_frame(m ? FIST : OPEN, &h, 1.0f, d);
+        light_frame(m ? FIST : OPEN, &h, NULL, 1.0f, d);
         int l[] = { d[BR], d[R], d[G], d[B], d[W] };
         for (int k = 0; k < 5; k++) if (l[k] > max_light) max_light = l[k];
         if (d[ST] > max_strobe) max_strobe = d[ST];
       }
   CHECK(max_light <= 165, "sweep: no light-emitting channel above 165");
   CHECK(max_strobe <= STROBE_MAX, "sweep: strobe never above STROBE_MAX");
+
+  /* calibrated curves: the pose points map to 0%, 50%, 100% and to the five hues */
+  {
+    CalData c; memset(&c, 0, sizeof c); cal_set_defaults(&c);
+    c.pitch_pts[0] = -60.0f; c.pitch_pts[1] = 2.0f; c.pitch_pts[2] = 70.0f;
+    c.roll_pts[0] = -46.0f; c.roll_pts[1] = -30.0f; c.roll_pts[2] = 7.0f;
+    c.roll_pts[3] = 53.0f; c.roll_pts[4] = 117.0f;
+    h = hv(-60.0f, 0.0f, 0.0f, 0.0f);
+    light_frame(OPEN, &h, &c, 1.0f, d); CHECK(d[BR] == 0, "calibrated: 0% pitch pose is 0 brightness");
+    h = hv(2.0f, 0.0f, 0.0f, 0.0f);
+    light_frame(OPEN, &h, &c, 1.0f, d); CHECK(d[BR] == 82, "calibrated: 50% pitch pose is 82 (half of 165)");
+    h = hv(70.0f, 0.0f, 0.0f, 0.0f);
+    light_frame(OPEN, &h, &c, 1.0f, d); CHECK(d[BR] == 165, "calibrated: max pitch pose is the cap (165)");
+    h = hv(70.0f, -46.0f, 0.0f, 0.0f);
+    light_frame(OPEN, &h, &c, 1.0f, d); CHECK(d[R] == 165 && d[G] == 0 && d[B] == 0, "calibrated: red pose is pure red");
+    h = hv(70.0f, 53.0f, 0.0f, 0.0f);
+    light_frame(OPEN, &h, &c, 1.0f, d); CHECK(d[R] == 0 && d[G] == 0 && d[B] == 165, "calibrated: blue pose is pure blue");
+    h = hv(70.0f, 117.0f, 0.0f, 0.0f);
+    light_frame(OPEN, &h, &c, 1.0f, d); CHECK(d[R] == 165 && d[B] == 165 && d[G] == 0, "calibrated: purple pose is purple (magenta end of the wheel)");
+  }
 
   TU_RESULT();
 }

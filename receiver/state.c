@@ -34,14 +34,15 @@ static void hand_update(ReceiverState *s, const GlovePacket *p) {
   if (cal == NULL) return;
 
   hand_values *h = &s->hand;
-  float alpha = 1.0f;
-  if (s->have_hand) alpha = HAND_SMOOTH_ALPHA;
+  float angle_alpha = s->have_hand ? ANGLE_SMOOTH_ALPHA : 1.0f;
+  float roll_alpha = s->have_hand ? ROLL_SMOOTH_ALPHA : 1.0f;
+  float flex_alpha = s->have_hand ? FLEX_SMOOTH_ALPHA : 1.0f;
   // Pitch and roll are offsets from the flat-hand baseline.
-  h->pitch += alpha * ((p->pitch_deg - cal->pitch_zero) - h->pitch);
-  h->roll += alpha * ((p->roll_deg - cal->roll_zero) - h->roll);
+  h->pitch += angle_alpha * ((p->pitch_deg - cal->pitch_zero) - h->pitch);
+  h->roll += roll_alpha * ((p->roll_deg - cal->roll_zero) - h->roll);
   for (int i = 0; i < GLOVE_FINGER_COUNT; i++) {
     float target = normalize_flex(cal, i, p->flex_raw[i]);
-    h->flex_val[i] += alpha * (target - h->flex_val[i]);
+    h->flex_val[i] += flex_alpha * (target - h->flex_val[i]);
   }
   s->have_hand = true;
 }
@@ -86,6 +87,10 @@ static void mode_enter(ReceiverState *s, Mode next, uint32_t now_ms) {
     cal_capture_clear();
     printf("LOG CAL step=fist\n");
   }
+  if (next == CAL_POSE) {
+    printf("LOG CAL step=poses\n");
+    cal_pose_begin(now_ms);
+  }
 }
 
 void state_begin(ReceiverState *s, uint32_t now_ms) {
@@ -107,6 +112,7 @@ void state_begin(ReceiverState *s, uint32_t now_ms) {
 void state_tick(ReceiverState *s, const GlovePacket *p_or_null, uint32_t now_ms) {
   const CalData *cal = calibration_get();
   bool boot_long = cal_button_held(now_ms);
+  bool tapped = cal_button_tapped(now_ms);
   uint32_t elapsed = now_ms - s->entered_ms;
   uint32_t capture_end = CAL_SETTLE_MS + CAL_CAPTURE_MS;
   Mode next = s->mode;
@@ -134,9 +140,8 @@ void state_tick(ReceiverState *s, const GlovePacket *p_or_null, uint32_t now_ms)
       if (elapsed >= capture_end) {
         CalResult result = cal_finish_fist();
         if (result == CAL_OK) {
-          s->have_hand = false;   // smoothing starts fresh for OPEN
           s->fist_disabled_logged = false;
-          next = OPEN;
+          next = CAL_POSE;
         } else {
           printf("LOG CAL failed reason=%s\n", cal_fail_reason(result));
           next = NO_CAL;
@@ -144,6 +149,16 @@ void state_tick(ReceiverState *s, const GlovePacket *p_or_null, uint32_t now_ms)
         }
       }
       break;
+
+    case CAL_POSE: {
+      cal_pose_sample(now_ms, p_or_null);
+      PoseEvent ev = cal_pose_step(now_ms, tapped);
+      if (ev == POSE_EVT_DONE || ev == POSE_EVT_FAILED || ev == POSE_EVT_TIMEOUT) {
+        s->have_hand = false;   // smoothing starts fresh for OPEN
+        next = OPEN;
+      }
+      break;
+    }
 
     case OPEN:
       if (cal == NULL) break;

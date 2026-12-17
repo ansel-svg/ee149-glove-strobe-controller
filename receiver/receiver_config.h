@@ -44,8 +44,23 @@
 // Raw ADC counts. A finger whose open and closed readings differ by less is disabled.
 #define CAL_MIN_SPAN 300
 
-// Smoothing: each new packet moves a smoothed value this fraction of the way to the raw value.
-#define HAND_SMOOTH_ALPHA 0.3f
+// Pose step (after the fist step): the wearer holds each of the 8 poses in turn and gives one
+// quick BOOT press (shorter than CAL_HOLD_MS, longer than CAL_TAP_MIN_MS) per pose. Each press
+// records the average pitch and roll of the last CAL_POSE_AVG_MS. If no press arrives for
+// CAL_POSE_TIMEOUT_MS, the pose step is abandoned and the default ranges stay.
+#define CAL_TAP_MIN_MS 50
+#define CAL_POSE_AVG_MS 1000
+#define CAL_POSE_TIMEOUT_MS 60000
+
+// Smoothing: each new packet moves a smoothed value this fraction of the way to the raw value
+// (1 = no smoothing). The glove fuses its gyro (glove/src/imu.c), so pitch and roll arrive steady
+// and are used as sent. 0.5 evens out the jumps while the hand moves (about 5 ms of lag at
+// 200 packets/s). Set 1.0 for no smoothing.
+#define ANGLE_SMOOTH_ALPHA 0.5f
+// Roll drives hue, and the hue curve is steep between red and yellow, so roll noise shows up as
+// hue jitter. It gets its own, slower smoothing (about 25 ms of lag at 200 packets/s).
+#define ROLL_SMOOTH_ALPHA 0.2f
+#define FLEX_SMOOTH_ALPHA 0.3f
 
 // Fist hysteresis on normalized flex (0 open .. 1 closed): OPEN becomes FIST when every finger
 // is at or above FIST_CLOSE_LEVEL; FIST becomes OPEN when any finger drops below FIST_OPEN_LEVEL.

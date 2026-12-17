@@ -20,12 +20,13 @@
 extern "C" {
 #endif
 
-// NO_CAL, CAL_FLAT and CAL_FIST are calibration modes (tickets 7 and 8); not reached yet.
+// NO_CAL, CAL_FLAT, CAL_FIST and CAL_POSE are the calibration steps, in that order.
 typedef enum {
 NO_CAL,
 
 CAL_FLAT,
 CAL_FIST,
+CAL_POSE,
 
 OPEN,
 FIST } Mode;

@@ -21,6 +21,7 @@
 
 	Interfaces with: state.h, led_profile.h, receiver_config.h
 */
+#include <stddef.h>
 #include "light_map.h"
 #include "led_profile.h"
 #include "receiver_config.h"
@@ -68,8 +69,38 @@ static uint8_t strobe_off(const FixtureProfile *prof) {
   return (uint8_t)off;
 }
 
-void light_frame(Mode mode, const hand_values *hand_values, float fade_factor, uint8_t *dmx_channels) {
+// Piecewise-linear curve through points (x[i], y[i]), x strictly rising; flat beyond the ends.
+static float piecewise(float v, const float *x, const float *y, int n) {
+  if (v <= x[0]) return y[0];
+  for (int i = 0; i < n - 1; i++) {
+    if (v <= x[i + 1]) {
+      float t = (v - x[i]) / (x[i + 1] - x[i]);
+      return y[i] + t * (y[i + 1] - y[i]);
+    }
+  }
+  return y[n - 1];
+}
+
+// Brightness unit at the 0%, 50% and 100% pitch poses; hue degrees at the roll poses for
+// red, yellow, green, blue and purple.
+static const float BRIGHT_Y[3] = {0.0f, 0.5f, 1.0f};
+static const float HUE_Y[5] = {0.0f, 60.0f, 120.0f, 240.0f, 300.0f};
+
+// Ease-in below the 50% pose: 0..0.5 maps to 0..0.5 with zero slope at 0, so the first few
+// percent of brightness ramp up slowly instead of jumping with small hand movements. Above 50% it
+// is the identity, so the 50% pose still reads as half.
+static float low_end_ease(float u) {
+  if (u >= 0.5f) return u;
+  return 2.0f * u * u;
+}
+
+void light_frame(Mode mode, const hand_values *hand_values, const CalData *cal, float fade_factor, uint8_t *dmx_channels) {
   const FixtureProfile *prof = &FIXTURE_PROFILE;
+  CalData defaults;
+  if (cal == NULL) {
+    cal_set_defaults(&defaults);
+    cal = &defaults;
+  }
   for (int i = 0; i < DMX_CHANNELS; i++) dmx_channels[i] = 0;
   if (fade_factor < 0.0f) fade_factor = 0.0f;
   if (fade_factor > 1.0f) fade_factor = 1.0f;
@@ -79,11 +110,11 @@ void light_frame(Mode mode, const hand_values *hand_values, float fade_factor, u
   // Control values for this frame, each 0..1 (strobe_unit < 0 means strobe_off).
   float bright = 0.0f, hue_deg = 0.0f, white = 0.0f, strobe_unit = -1.0f;
   if (!black && mode == OPEN) {
-    bright = unit_from_range(hand_values->pitch, PITCH_MIN_DEG, PITCH_MAX_DEG);
-    hue_deg = 300.0f * unit_from_range(hand_values->roll, ROLL_MIN_DEG, ROLL_MAX_DEG);
+    bright = low_end_ease(piecewise(hand_values->pitch, cal->pitch_pts, BRIGHT_Y, 3));
+    hue_deg = piecewise(hand_values->roll, cal->roll_pts, HUE_Y, 5);
   } else if (!black && mode == FIST) {
-    bright = unit_from_range(hand_values->held_pitch, PITCH_MIN_DEG, PITCH_MAX_DEG);
-    hue_deg = 300.0f * unit_from_range(hand_values->held_roll, ROLL_MIN_DEG, ROLL_MAX_DEG);
+    bright = low_end_ease(piecewise(hand_values->held_pitch, cal->pitch_pts, BRIGHT_Y, 3));
+    hue_deg = piecewise(hand_values->held_roll, cal->roll_pts, HUE_Y, 5);
     strobe_unit = unit_from_range(hand_values->pitch, PITCH_MIN_DEG, PITCH_MAX_DEG);
     white = unit_from_range(hand_values->roll, ROLL_MIN_DEG, ROLL_MAX_DEG);
   }

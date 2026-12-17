@@ -14,14 +14,16 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "state.h"
+#include "calibration.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// Writes one frame of DMX_CHANNELS values from the mode, hand values and fade factor, using
-// the output table and the fixture profile chosen in receiver_config.h. See light_map.c.
-void light_frame(Mode mode, const hand_values *hand_values, float fade_factor, uint8_t *dmx_channels);
+// Writes one frame of DMX_CHANNELS values from the mode, hand values, calibration and fade
+// factor, using the output table and the fixture profile chosen in receiver_config.h. cal may be
+// NULL (the default curves are used). See light_map.c.
+void light_frame(Mode mode, const hand_values *hand_values, const CalData *cal, float fade_factor, uint8_t *dmx_channels);
 
 #ifdef __cplusplus
 }

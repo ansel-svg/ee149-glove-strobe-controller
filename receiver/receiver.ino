@@ -77,7 +77,7 @@ void loop() {
     last_output_ms = curr_time;
 
     uint8_t dmx_channels[DMX_CHANNELS];
-    light_frame(receiver_state.mode, &receiver_state.hand, fade_factor, dmx_channels);
+    light_frame(receiver_state.mode, &receiver_state.hand, calibration_get(), fade_factor, dmx_channels);
     dmx_line_print(dmx_channels, DMX_CHANNELS);
   }
 }
