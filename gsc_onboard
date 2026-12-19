@@ -1,0 +1,374 @@
+#!/usr/bin/env bash
+# demo-day: one command from this laptop to the debug screen.
+#
+#   ./demo-day               full run (below)
+#   ./demo-day --setup       laptop checks only (what pipe/setup.sh used to do), then exit
+#   ./demo-day --no-browser  full run without opening the OLA web UI
+#
+# Full run, in the order the hardware allows:
+#   1 laptop       /run/lock permission, OLA config (Enttec only), pipe build
+#   2 OLA          olad up, Enttec patched to universe 1, light blacked out, web UI opened
+#   3 glove        power it, check its LED
+#   4 receiver     plug it in; the script picks its port by plug order
+#   5 calibration  BOOT button on the receiver; its LOG lines shown live (Enter skips)
+#   then the debug screen: the pipe in the foreground, printing every receiver LOG line.
+# Calibration runs inside the receiver, so the receiver is plugged in before it.
+#
+# Every laptop step checks before it acts: on a laptop that is already set up, the run does no
+# build, no config write and no sudo. Run it as yourself; it asks for sudo only when /run/lock
+# needs the permission again (it resets on every reboot).
+#
+# Stop: Ctrl-C ONCE on the debug screen. The pipe blacks out the light, then exits.
+# olad keeps running, so the next run skips its start-up.
+
+set -u
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PIPE_SRC_DIR="$REPO/pipe/src"
+PIPE_BIN="$REPO/pipe/bin/bin/pipe_bridge"   # where lfc puts it with --output-path pipe/bin
+CONF_SRC="$REPO/pipe/ola/ola-usbserial.linux.conf"
+OLA_DIR="$HOME/.ola"
+OLA_RPC_PORT=9010                            # what the pipe itself checks
+OLA_URL="http://localhost:9090"
+ENTTEC_PREFIX="/dev/serial/by-id/usb-ENTTEC_DMX_USB_PRO"
+CH340_VENDOR="1a86"                          # glove and receiver both; they share one by-id name
+RUN_DIR="${XDG_RUNTIME_DIR:-/tmp}/demo-day"  # olad and build logs
+
+SETUP_ONLY=0
+OPEN_BROWSER=1
+for arg in "$@"; do
+  case "$arg" in
+    --setup) SETUP_ONLY=1 ;;
+    --no-browser) OPEN_BROWSER=0 ;;
+    -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
+    *) echo "unknown option: $arg (try --help)" >&2; exit 2 ;;
+  esac
+done
+
+if [ -t 1 ]; then B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; N=$'\e[0m'; else B= G= Y= R= N=; fi
+WARNED=0
+step() { printf '\n%s== %s%s\n' "$B" "$*" "$N"; }
+ok()   { printf '  %sok%s    %s\n' "$G" "$N" "$*"; }
+note() { printf '  ..    %s\n' "$*"; }
+warn() { printf '  %swarn%s  %s\n' "$Y" "$N" "$*"; WARNED=1; }
+die()  { printf '  %sFAIL%s  %s\n' "$R" "$N" "$*" >&2; exit 1; }
+ask()  { printf '\n  %s>> %s%s\n' "$B" "$*" "$N"; }
+need() { command -v "$1" >/dev/null 2>&1 || die "$1 not found ($2)"; }
+
+# Throws away keys pressed while the script was busy, so a stray Enter can't skip a prompt.
+drain_input() { local _; while read -r -s -t 0.01 -n 1000 _; do :; done; }
+
+[ "$(uname -s)" = Linux ] || die "Linux only (macOS: INSTRUCTIONS.txt section 6)"
+[ "$(id -u)" != 0 ] || die "run ./demo-day as yourself, not with sudo; it calls sudo for the one step that needs it"
+[ "$SETUP_ONLY" = 1 ] || [ -t 0 ] || die "the full run needs a terminal (it asks you to plug things in)"
+mkdir -p "$RUN_DIR"
+
+for t in olad ola_dev_info ola_patch ola_set_dmx ola_streaming_client udevadm setsid stty; do
+  need "$t" "Arch: sudo pacman -S ola (udevadm, setsid, stty: systemd / util-linux / coreutils)"
+done
+
+# ---------------------------------------------------------------- olad helpers
+olad_running() { pgrep -x olad >/dev/null 2>&1; }
+# The RPC port, not an OLA tool: OLA's tools start olad themselves when it is down.
+rpc_up() { (exec 3<>"/dev/tcp/127.0.0.1/$OLA_RPC_PORT") 2>/dev/null; }
+
+stop_olad() { # stop_olad <why>
+  olad_running || return 0
+  note "stopping olad ($1)"
+  pkill -x olad || die "could not stop olad (started by another user?)"
+  local i
+  for i in $(seq 50); do olad_running || return 0; sleep 0.1; done
+  die "olad did not stop"
+}
+
+start_olad() {
+  setsid -f olad -l 3 >>"$RUN_DIR/olad.log" 2>&1 </dev/null
+  local i
+  for i in $(seq 100); do rpc_up && return 0; sleep 0.1; done
+  die "olad did not answer on port $OLA_RPC_PORT within 10 s; see $RUN_DIR/olad.log"
+}
+
+# Prints "<device> <port> <1 if patched to universe 1, else 0>" for the Enttec's OUT port,
+# or nothing if OLA has no Enttec. Call only when rpc_up.
+enttec_in_ola() {
+  ola_dev_info 2>/dev/null | awk '
+    /^Device [0-9]+:/ { dev = ""; if ($0 ~ /Enttec/) { dev = $2; sub(":", "", dev) } next }
+    dev != "" && /port [0-9]+, OUT/ {
+      p = $2; sub(",", "", p)
+      print dev, p, ($0 ~ /patched to universe 1([^0-9]|$)/) ? 1 : 0
+      exit
+    }'
+}
+
+wait_enttec_in_ola() { # wait_enttec_in_ola <tenths of a second>
+  local i info
+  for i in $(seq "$1"); do
+    info="$(enttec_in_ola)"
+    [ -n "$info" ] && { echo "$info"; return 0; }
+    sleep 0.1
+  done
+  return 1
+}
+
+enttec_plugged() { compgen -G "$ENTTEC_PREFIX*" >/dev/null; }
+
+# ---------------------------------------------------------------- board helpers
+# Every CH340 board (glove or receiver) plugged in now, one /dev/ttyUSBn per line.
+ch340_ttys() {
+  local t
+  for t in /dev/ttyUSB*; do
+    [ -e "$t" ] || continue
+    udevadm info -q property -n "$t" 2>/dev/null | grep -qx "ID_VENDOR_ID=$CH340_VENDOR" && echo "$t"
+  done
+}
+
+# Waits for a CH340 board that was not plugged in when it started, and prints its tty.
+# A board unplugged and plugged back in counts as new, even if it gets the same ttyUSBn.
+wait_new_board() {
+  local before now t polls=0
+  before="$(ch340_ttys)"
+  while :; do
+    sleep 0.2
+    now="$(ch340_ttys)"
+    for t in $now; do
+      grep -qxF "$t" <<<"$before" || { echo "$t"; return 0; }
+    done
+    before="$(grep -xF -f <(printf '%s\n' $now) <<<"$before")"   # forget unplugged boards
+    polls=$((polls + 1))
+    # stderr: this runs inside $(...), whose stdout is the tty it returns
+    [ "$polls" = 25 ] && warn "still no board after 5 s: the laptop sees no new USB serial device. A charge-only USB-C cable powers the board (LED on) but carries no data: use a data cable, push it fully in, or try another USB port." >&2
+  done
+}
+
+# An earlier pipe_bridge left running would open the receiver's port too and split its lines
+# with this run. One TERM is a clean stop: the pipe blacks out the light, then exits.
+stop_old_pipe() {
+  pgrep -x pipe_bridge >/dev/null || return 0
+  note "stopping a pipe_bridge that is still running (it would read the receiver's port too)"
+  pkill -TERM -x pipe_bridge
+  local i
+  for i in $(seq 30); do
+    pgrep -x pipe_bridge >/dev/null || { ok "old pipe stopped"; return 0; }
+    sleep 0.1
+  done
+  die "an old pipe_bridge did not stop; press Ctrl-C once in its terminal, then run ./demo-day again"
+}
+
+# The by-path name of a tty: tied to the USB socket, so a replug into the same socket keeps
+# working, and unlike the by-id name it differs between the glove and the receiver.
+stable_port() {
+  udevadm settle -t 2 2>/dev/null
+  local link
+  for link in /dev/serial/by-path/*; do
+    [ -e "$link" ] && [ "$(readlink -f "$link")" = "$1" ] && { echo "$link"; return; }
+  done
+  echo "$1"
+}
+
+# ---------------------------------------------------------------- 1 laptop
+ensure_lock_acl() {
+  if [ -w /run/lock ]; then ok "/run/lock writable (OLA can lock the Enttec's port)"; return; fi
+  need setfacl "Arch: sudo pacman -S acl"
+  note "sudo: letting $USER lock serial ports in /run/lock (resets on reboot)"
+  sudo setfacl -m "u:$USER:rwx" /run/lock || die "could not set the ACL on /run/lock"
+  ok "/run/lock ACL set"
+  stop_olad "it started before it could lock the Enttec's port"
+}
+
+usbserial_conf_matches() {
+  [ -f "$OLA_DIR/ola-usbserial.conf" ] &&
+    diff -q <(grep -vE '^#' "$CONF_SRC" | sort) <(grep -vE '^#' "$OLA_DIR/ola-usbserial.conf" | sort) >/dev/null 2>&1
+}
+
+other_plugins_enabled() { # every plugin but usbserial and dummy should be off
+  local f
+  for f in "$OLA_DIR"/ola-*.conf; do
+    case "${f##*/}" in ola-usbserial.conf|ola-dummy.conf) continue ;; esac
+    grep -qE '^enabled *= *true' "$f" 2>/dev/null && return 0
+  done
+  return 1
+}
+
+ensure_ola_config() {
+  if usbserial_conf_matches && ! other_plugins_enabled; then
+    ok "OLA config: Enttec only"
+    return
+  fi
+  stop_olad "olad rewrites its config when it exits"
+  mkdir -p "$OLA_DIR"
+  if [ -f "$OLA_DIR/ola-usbserial.conf" ] && ! usbserial_conf_matches; then
+    cp "$OLA_DIR/ola-usbserial.conf" "$OLA_DIR/ola-usbserial.conf.bak"
+    note "old ola-usbserial.conf saved as ola-usbserial.conf.bak"
+  fi
+  cp "$CONF_SRC" "$OLA_DIR/ola-usbserial.conf"
+  local f
+  for f in "$OLA_DIR"/ola-*.conf; do
+    case "${f##*/}" in ola-usbserial.conf|ola-dummy.conf) continue ;; esac
+    sed -i -E 's/^enabled *= *true/enabled = false/' "$f"
+  done
+  ok "OLA config installed: only the Enttec (and Dummy) plugins enabled"
+}
+
+find_lfc() {
+  command -v lfc 2>/dev/null && return 0
+  local c
+  for c in "$HOME"/tools/lf-cli/*/bin/lfc; do [ -x "$c" ] && { echo "$c"; return 0; }; done
+  return 1
+}
+
+ensure_pipe_built() {
+  if [ -x "$PIPE_BIN" ] && [ -z "$(find "$PIPE_SRC_DIR" -newer "$PIPE_BIN" -print -quit)" ]; then
+    ok "pipe built and newer than pipe/src"
+    return
+  fi
+  local lfc
+  lfc="$(find_lfc)" || die "lfc not found: get lf-cli-0.13.* from https://github.com/lf-lang/lingua-franca/releases"
+  need java "lfc runs on the JVM; Arch: sudo pacman -S jdk-openjdk"
+  need cmake "Arch: sudo pacman -S cmake"
+  need gcc "Arch: sudo pacman -S base-devel"
+  note "building the pipe with lfc (log: $RUN_DIR/build.log)"
+  if ! (cd "$REPO/pipe" && "$lfc" "$PIPE_SRC_DIR/pipe_bridge.lf" --output-path "$REPO/pipe/bin") >"$RUN_DIR/build.log" 2>&1; then
+    tail -n 20 "$RUN_DIR/build.log" >&2
+    die "lfc build failed; full log: $RUN_DIR/build.log"
+  fi
+  [ -x "$PIPE_BIN" ] || die "lfc finished but $PIPE_BIN is missing"
+  ok "pipe built"
+}
+
+step "1/5 Laptop"
+ensure_lock_acl
+ensure_ola_config
+ensure_pipe_built
+
+if [ "$SETUP_ONLY" = 1 ]; then
+  if enttec_plugged; then ok "Enttec plugged in"; else warn "Enttec not plugged in (fine for now; ./demo-day waits for it)"; fi
+  step "Ready: run ./demo-day"
+  exit 0
+fi
+
+# ---------------------------------------------------------------- 2 OLA
+step "2/5 OLA"
+stop_old_pipe
+OLAD_FRESH=0
+if rpc_up; then
+  ok "olad already running"
+else
+  start_olad
+  OLAD_FRESH=1
+  ok "olad started (log: $RUN_DIR/olad.log)"
+fi
+
+ENTTEC="$(enttec_in_ola)"
+# A just-started olad may need a moment to open an Enttec that is already plugged in.
+if [ -z "$ENTTEC" ] && [ "$OLAD_FRESH" = 1 ] && enttec_plugged; then
+  ENTTEC="$(wait_enttec_in_ola 30)"
+fi
+if [ -z "$ENTTEC" ]; then
+  if ! enttec_plugged; then
+    drain_input
+    ask "Plug in the Enttec (USB), with its XLR cable in the light's DMX IN."
+    polls=0
+    until enttec_plugged; do
+      sleep 0.2
+      polls=$((polls + 1))
+      [ "$polls" = 25 ] && warn "still no Enttec after 5 s: check the USB cable, or try another USB port."
+    done
+    ok "Enttec plugged in"
+  fi
+  stop_olad "so it opens the Enttec now"
+  start_olad
+  ENTTEC="$(wait_enttec_in_ola 50)" ||
+    die "OLA does not see the Enttec. Check: ls /dev/serial/by-id/ and $RUN_DIR/olad.log"
+fi
+read -r ENTTEC_DEV ENTTEC_PORT ENTTEC_PATCHED <<<"$ENTTEC"
+if [ "$ENTTEC_PATCHED" = 1 ]; then
+  ok "Enttec (OLA device $ENTTEC_DEV) patched to universe 1"
+else
+  ola_patch -d "$ENTTEC_DEV" -p "$ENTTEC_PORT" -u 1 >/dev/null 2>&1 || die "ola_patch -d $ENTTEC_DEV -p $ENTTEC_PORT -u 1 failed"
+  ok "Enttec (OLA device $ENTTEC_DEV) patched to universe 1 (OLA keeps this patch)"
+fi
+
+ZERO_FRAME="$(printf '0,%.0s' $(seq 511))0"
+if ola_set_dmx -u 1 -d "$ZERO_FRAME" >/dev/null 2>&1; then ok "light blacked out"; else warn "could not send the blackout frame"; fi
+
+if [ "$OPEN_BROWSER" = 1 ] && command -v xdg-open >/dev/null 2>&1; then
+  xdg-open "$OLA_URL" >/dev/null 2>&1 &
+  disown
+fi
+ok "OLA web UI: $OLA_URL"
+ok "laptop side ready in ${SECONDS} s"
+
+# ---------------------------------------------------------------- 3 glove
+step "3/5 Glove"
+drain_input
+ask "Power the glove (power bank or laptop USB). Press any key once its blue LED BLINKS (solid = IMU not answering)."
+GLOVE_TTY=""
+before="$(ch340_ttys)"
+until read -r -s -n 1 -t 0.2 _; do
+  for t in $(ch340_ttys); do
+    grep -qxF "$t" <<<"$before" || { GLOVE_TTY="$t"; before="$before"$'\n'"$t"; }
+  done
+done
+if [ -n "$GLOVE_TTY" ]; then ok "glove on laptop USB ($GLOVE_TTY); the pipe will not read it"; else ok "glove on"; fi
+
+# ---------------------------------------------------------------- 4 receiver
+step "4/5 Receiver"
+# Both boards show up under one by-id name, so the receiver is picked by plug order.
+mapfile -t FREE < <(ch340_ttys | grep -vxF "${GLOVE_TTY:-none}")
+RX_TTY=""
+drain_input
+case "${#FREE[@]}" in
+  0) ask "Plug the RECEIVER into the laptop." ;;
+  1) ask "A board is already plugged in on ${FREE[0]}. Is it the RECEIVER? [Y/n]"
+     read -r -s -n 1 yn
+     if [ "$yn" = n ] || [ "$yn" = N ]; then
+       GLOVE_TTY="${FREE[0]}"
+       ask "Plug the RECEIVER into the laptop."
+     else
+       RX_TTY="${FREE[0]}"
+     fi ;;
+  *) ask "${#FREE[@]} boards are plugged in. Unplug the RECEIVER and plug it back in." ;;
+esac
+[ -n "$RX_TTY" ] || RX_TTY="$(wait_new_board)"
+PIPE_PORT="$(stable_port "$RX_TTY")"
+ok "receiver on $PIPE_PORT"
+
+# ---------------------------------------------------------------- 5 calibration
+step "5/5 Calibration"
+cat <<'EOF'
+  The receiver keeps its last calibration in flash. To keep it, just press any key.
+  To calibrate (glove on and sending):
+    1. Hold the RECEIVER's BOOT button 1.5 s, then let go.   -> LOG CAL step=flat
+    2. Hand FLAT and still, palm down, about 3 s.             -> LOG CAL step=fist
+    3. FIST, held still, about 3 s.                           -> LOG CAL saved enabled=0x1E
+  "finger=0 disabled" is the unwired thumb. "LOG CAL failed": hold BOOT again to retry.
+  Press any key when it says saved.
+
+  Receiver output (DMX: lines hidden):
+EOF
+READER_PID=""
+trap '[ -n "$READER_PID" ] && kill "$READER_PID" 2>/dev/null' EXIT
+trap 'exit 130' INT TERM
+# The pipe is not running yet, so this is the port's only reader. HUPCL off, as in the pipe,
+# so closing the port does not drop the board's DTR.
+stty -F "$RX_TTY" 115200 raw -echo -hupcl clocal 2>/dev/null || warn "could not set up $RX_TTY"
+LC_ALL=C sed -u -e 's/\r$//' -e '/^DMX:/d' -e 's/^/  | /' <"$RX_TTY" &
+READER_PID=$!
+drain_input
+read -r -s -n 1 _
+kill "$READER_PID" 2>/dev/null
+wait "$READER_PID" 2>/dev/null
+READER_PID=""
+trap - EXIT INT TERM
+
+# ---------------------------------------------------------------- debug screen
+[ "$WARNED" = 1 ] || printf '\e[H\e[2J'   # keep earlier warnings on screen
+cat <<EOF
+${B}== Debug screen${N}   Ctrl-C ONCE: the light goes black, then the pipe exits
+   OLA web UI  $OLA_URL  (leave its DMX Console closed: it also writes universe 1)
+   receiver    $PIPE_PORT  (replug into the same USB socket and the pipe picks it back up)
+   glove       ${GLOVE_TTY:-battery / power bank}
+   Every receiver line except DMX: shows below: LOG LINK, LOG MODE, LOG CAL.
+
+EOF
+exec env PIPE_PORT="$PIPE_PORT" "$PIPE_BIN"

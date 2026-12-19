@@ -24,7 +24,7 @@
 
 // Link loss: no valid packet for LINK_TIMEOUT_MS starts the fade to black.
 // FADE_MS is the time to go from 0 to 1 (or 1 to 0). black within LINK_TIMEOUT_MS + FADE_MS = ~200 ms
-// (glove sends every 20 ms, so 100 ms -> about 5 missed packets)
+// (glove sends every 5 ms, so 100 ms -> about 20 missed packets)
 #define LINK_TIMEOUT_MS 100
 #define FADE_MS 100
 

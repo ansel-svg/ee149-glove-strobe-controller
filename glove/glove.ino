@@ -1,10 +1,11 @@
 /*
 	Sketch entry point for the glove (transmitter).
-	Every GLOVE_SEND_PERIOD_MS: reads the MPU-6050 over I2C and the flex sensors on the ADC,
-	turns them into one GlovePacket, and sends it over ESP-NOW to the receiver.
-	All calibration, smoothing and light mapping happen on the receiver.
+	Every GLOVE_SEND_PERIOD_MS: reads the MPU-6050 (accelerometer + gyro) over I2C and the flex
+	sensors on the ADC, fuses accel and gyro into pitch and roll (src/imu.c), turns them into one
+	GlovePacket, and sends it over ESP-NOW to the receiver.
+	All calibration, flex smoothing and light mapping happen on the receiver.
 
-	Input: MPU-6050 accelerometer (I2C), flex sensors (ADC1 pins)
+	Input: MPU-6050 accelerometer and gyro (I2C), flex sensors (ADC1 pins)
 
 	Output: GlovePacket over ESP-NOW to RECEIVER_MAC on ESPNOW_CHANNEL;
 	debug lines on Serial (115200 baud) when GLOVE_DEBUG_PRINT is 1
@@ -27,9 +28,14 @@
 
 #define MPU_REG_PWR_MGMT_1 0x6B
 #define MPU_REG_CONFIG 0x1A
+#define MPU_REG_GYRO_CONFIG 0x1B
 #define MPU_REG_ACCEL_CONFIG 0x1C
 #define MPU_REG_ACCEL_XOUT_H 0x3B
 #define IMU_RETRY_MS 1000
+
+// Gyro range +-1000 deg/s (GYRO_CONFIG FS_SEL 2): fast wrist flicks stay in range.
+#define MPU_GYRO_FS_1000 0x10
+#define GYRO_LSB_PER_DPS 32.8f
 
 static uint8_t imu_addr = 0;  // 0 = not found yet
 static uint32_t last_imu_try_ms = 0;
@@ -55,7 +61,8 @@ static bool imu_begin(void) {
   if (imu_addr == 0) return false;
 
   bool ok = imu_write(MPU_REG_PWR_MGMT_1, 0x01);  // wake up, clock from the X gyro
-  ok = ok && imu_write(MPU_REG_CONFIG, 0x04);     // low-pass filter ~21 Hz to cut vibration
+  ok = ok && imu_write(MPU_REG_CONFIG, IMU_DLPF_CFG);  // low-pass filter, see glove_config.h
+  ok = ok && imu_write(MPU_REG_GYRO_CONFIG, MPU_GYRO_FS_1000);
   ok = ok && imu_write(MPU_REG_ACCEL_CONFIG, 0x08);  // +-4 g
   if (!ok) imu_addr = 0;
   return ok;
@@ -67,30 +74,24 @@ static int16_t read_i16(void) {
   return (int16_t)((hi << 8) | lo);
 }
 
-// Raw accelerometer counts. Units don't matter: imu_angles only uses the direction.
-static bool imu_read(float *ax, float *ay, float *az) {
+// One burst of 14 registers: accel x, y, z, temperature, gyro x, y, z. Accel stays in raw counts
+// (only its direction is used); gyro is converted to deg/s.
+static bool imu_read(ImuSample *sample) {
   if (imu_addr == 0) return false;
   Wire.beginTransmission(imu_addr);
   Wire.write(MPU_REG_ACCEL_XOUT_H);
   if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom((uint16_t)imu_addr, (size_t)6, true) != 6) return false;
-  *ax = (float)read_i16();
-  *ay = (float)read_i16();
-  *az = (float)read_i16();
+  if (Wire.requestFrom((uint16_t)imu_addr, (size_t)14, true) != 14) return false;
+  for (int i = 0; i < 3; i++) sample->accel[i] = (float)read_i16();
+  (void)read_i16();  // temperature, unused
+  for (int i = 0; i < 3; i++) sample->gyro_dps[i] = (float)read_i16() / GYRO_LSB_PER_DPS;
   return true;
 }
 
-// Sensor axes -> hand axes, using the mounting fix-ups in glove_config.h.
-static void to_hand_frame(float sx, float sy, float sz, float *ax, float *ay, float *az) {
-#if IMU_SWAP_XY
-  float t = sx;
-  sx = sy;
-  sy = t;
-#endif
-  *ax = IMU_X_SIGN * sx;
-  *ay = IMU_Y_SIGN * sy;
-  *az = IMU_Z_SIGN * sz;
-}
+// Mounting fix-ups from glove_config.h. The pose module applies them to accel and gyro alike.
+static const ImuMount imu_mount = {IMU_SWAP_XY != 0, IMU_X_SIGN, IMU_Y_SIGN, IMU_Z_SIGN};
+static ImuPose imu_pose;
+static uint32_t last_imu_us = 0;
 
 // ---------- flex sensors ----------
 
@@ -157,6 +158,7 @@ void setup() {
   pinMode(GLOVE_LED_PIN, OUTPUT);
   analogReadResolution(12);  // 0-4095, what FLEX_ADC_MAX and the receiver expect
 
+  imu_pose_init(&imu_pose, imu_mount);
   Wire.begin(IMU_SDA_PIN, IMU_SCL_PIN);
   Wire.setClock(IMU_I2C_HZ);
   if (imu_begin()) {
@@ -182,17 +184,29 @@ void loop() {
     last_imu_try_ms = now;
     if (imu_begin()) Serial.printf("LOG IMU found at 0x%02X\n", imu_addr);
   }
-  float sx = 0, sy = 0, sz = 0;
-  bool imu_ok = imu_read(&sx, &sy, &sz);
+  ImuSample sample = {};
+  bool imu_ok = imu_read(&sample);
   if (!imu_ok && imu_addr != 0) {
     Serial.println("LOG IMU read failed");
     imu_addr = 0;  // re-detect on the next retry
     last_imu_try_ms = now;
   }
 
-  float ax, ay, az, pitch = 0, roll = 0;
-  to_hand_frame(sx, sy, sz, &ax, &ay, &az);
-  if (imu_ok) imu_angles(ax, ay, az, &pitch, &roll);
+  // After an outage the gap is longer than IMU_MAX_GAP_S, so the pose restarts from the
+  // accelerometer; the gyro offset measured at power-on is kept.
+  float pitch = 0, roll = 0;
+  if (imu_ok) {
+    uint32_t now_us = micros();
+    bool was_ready = imu_pose.gyro_ready;
+    imu_pose_update(&imu_pose, &sample, (float)(now_us - last_imu_us) * 1e-6f);
+    last_imu_us = now_us;
+    if (imu_pose.gyro_ready && !was_ready) {
+      Serial.printf("LOG IMU gyro ready, offset %.2f,%.2f,%.2f deg/s\n", imu_pose.gyro_bias_dps[0],
+                    imu_pose.gyro_bias_dps[1], imu_pose.gyro_bias_dps[2]);
+    }
+    pitch = imu_pose.pitch_deg;
+    roll = imu_pose.roll_deg;
+  }
 
   uint16_t flex[GLOVE_FINGER_COUNT];
   flex_read_all(flex);
@@ -216,8 +230,10 @@ void loop() {
 #if GLOVE_DEBUG_PRINT
   if (now - last_debug_ms >= GLOVE_DEBUG_PERIOD_MS) {
     last_debug_ms = now;
-    Serial.printf("seq=%lu imu=%s pitch=%6.1f roll=%6.1f raw=%6.0f,%6.0f,%6.0f flex=%u,%u,%u,%u,%u sendfail=%lu\n",
-                  (unsigned long)packet.seq, imu_ok ? "ok" : "FAIL", pitch, roll, sx, sy, sz,
+    // gyro=cal: still measuring the gyro offset (hold the hand still), angles are accel only.
+    Serial.printf("seq=%lu imu=%s gyro=%s pitch=%6.1f roll=%6.1f raw=%6.0f,%6.0f,%6.0f flex=%u,%u,%u,%u,%u sendfail=%lu\n",
+                  (unsigned long)packet.seq, imu_ok ? "ok" : "FAIL", imu_pose.gyro_ready ? "ok" : "cal",
+                  pitch, roll, sample.accel[0], sample.accel[1], sample.accel[2],
                   flex[0], flex[1], flex[2], flex[3], flex[4], (unsigned long)send_fail_count);
   }
 #endif

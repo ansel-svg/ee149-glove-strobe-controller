@@ -12,9 +12,11 @@ int main(void) {
 
   link_begin(false);  // no radio, just the queue
 
-  float pitch, roll;
-  imu_angles(-0.70710678f, 0.0f, 0.70710678f, &pitch, &roll);  // tilted up 45
-  radio_build_packet(&sent, 1, pitch, roll, flex, true);
+  ImuPose pose;
+  imu_pose_init(&pose, (ImuMount){false, 1, 1, 1});
+  ImuSample tilted = {{-0.70710678f, 0.0f, 0.70710678f}, {0.0f, 0.0f, 0.0f}};  // tilted up 45
+  imu_pose_update(&pose, &tilted, 0.0f);
+  radio_build_packet(&sent, 1, pose.pitch_deg, pose.roll_deg, flex, true);
   link_accept((const uint8_t *)&sent, sizeof sent);
 
   CHECK(packet_take(&got), "receiver accepts a glove packet");
